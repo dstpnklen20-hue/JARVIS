@@ -57,3 +57,23 @@ reply = "ok"
 type = "open_url"
 url = "https://music.youtube.com/"
 find_tab = ["YouTube Music", "* - YouTube Music"]
+
+[[command]]
+id = "open_avito"
+phrases = ["открой авито", "запусти авито", "зайди на авито"]
+description = "откроет Авито в браузере"
+reply = "ok"
+[command.action]
+type = "open_url"
+url = "https://www.avito.ru"
+find_tab = ["*Авито*", "*Avito*"]
+
+[[command]]
+id = "open_2gis"
+phrases = ["открой карту", "открой карты", "покажи карту", "открой два гис", "открой дубль гис"]
+description = "откроет карту 2ГИС в браузере"
+reply = "ok"
+[command.action]
+type = "open_url"
+url = "https://2gis.ru"
+find_tab = ["*2ГИС*", "*2GIS*"]

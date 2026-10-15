@@ -603,6 +603,9 @@ mod tests {
         assert_eq!(id("выключи звук"), "media_mute");
         assert_eq!(id("открой браузер"), "open_browser");
         assert_eq!(id("открой календарь"), "open_calendar");
+        assert_eq!(id("открой авито"), "open_avito");
+        assert_eq!(id("открой карту"), "open_2gis");
+        assert_eq!(id("джарвис открой карты"), "open_2gis");
         assert_eq!(id("открой диспетчер задач"), "app_task_manager");
         assert_eq!(id("запусти клод"), "app_claude");
         assert_eq!(id("запусти хап"), "app_happ");
