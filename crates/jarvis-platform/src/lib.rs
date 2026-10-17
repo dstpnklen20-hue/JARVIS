@@ -53,6 +53,10 @@ pub use windows::{
     release_all_keys, run_and_wait, set_volume, spawn_detached,
 };
 
+/// Микрофон в сыром режиме WASAPI — без шумоподавления и эффектов драйвера.
+#[cfg(windows)]
+pub use windows::{MicFailed, MicSink, RawMic};
+
 /// Мягкая остановка работающей копии извне (`jarvis --stop`).
 #[cfg(windows)]
 pub use windows::{

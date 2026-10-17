@@ -493,7 +493,8 @@ fn check_microphone(config: Option<&Config>) -> Item {
 /// Короткая запись с микрофона: доходит ли звук вообще.
 fn check_signal(config: &Config) -> Item {
     const TITLE: &str = "Сигнал";
-    let mut capture = match Capture::open(config.audio.input_device_name()) {
+    let mut capture = match Capture::open(config.audio.input_device_name(), config.audio.raw_input)
+    {
         Ok(c) => c,
         Err(e) => return Item::new(Status::Fail, TITLE, error_chain(&e)),
     };

@@ -46,6 +46,8 @@ const VOICE_REPORT_EVERY: Duration = Duration::from_millis(200);
 pub struct PipelineSettings {
     /// `None` — системный микрофон.
     pub device: Option<String>,
+    /// Сырой режим микрофона ([`Capture::open`]).
+    pub raw_input: bool,
     pub models: SpeechModels,
     pub matcher: WakeMatcher,
     /// Образец голоса и порог; `None` — голос не проверяется.
@@ -449,7 +451,7 @@ impl Worker<'_> {
     }
 
     fn open_capture(&self) -> Result<(Capture, StreamResampler), crate::AudioError> {
-        let capture = Capture::open(self.settings.device.as_deref())?;
+        let capture = Capture::open(self.settings.device.as_deref(), self.settings.raw_input)?;
         let resampler = StreamResampler::new(capture.sample_rate(), MODEL_RATE)?;
         (self.events)(PipelineEvent::Listening {
             device: capture.device_name().to_owned(),

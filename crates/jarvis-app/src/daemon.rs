@@ -155,6 +155,7 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
     let params = CoreParams {
         settings: PipelineSettings {
             device: config.audio.input_device_name().map(str::to_owned),
+            raw_input: config.audio.raw_input,
             models: hearing.models,
             matcher: hearing.matcher,
             voiceprint: hearing.voiceprint,

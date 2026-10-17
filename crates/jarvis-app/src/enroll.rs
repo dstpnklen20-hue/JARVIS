@@ -318,8 +318,8 @@ pub fn run_microphone(
             ..VadSettings::default()
         },
     )?;
-    let mut capture =
-        Capture::open(config.audio.input_device_name()).context("микрофон не открылся")?;
+    let mut capture = Capture::open(config.audio.input_device_name(), config.audio.raw_input)
+        .context("микрофон не открылся")?;
     let mut resampler = StreamResampler::new(capture.sample_rate(), MODEL_RATE)?;
 
     if plain {

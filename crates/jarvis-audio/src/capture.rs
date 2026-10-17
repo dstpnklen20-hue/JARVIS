@@ -4,6 +4,10 @@
 //! не выделяет память** — только сводит каналы в моно и кладёт отсчёты в
 //! lock-free кольцевой буфер. Всё остальное делает поток обработки,
 //! читающий буфер через [`Capture::read`].
+//!
+//! На Windows микрофон по возможности открывается в «сыром» режиме
+//! (`jarvis_platform::RawMic`) — мимо шумоподавления и эффектов драйвера;
+//! получатель так же только кладёт отсчёты в тот же буфер.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +22,9 @@ use crate::error::device_err;
 
 /// Ёмкость буфера: столько секунд звука переживёт подвисание обработки.
 const BUFFER_SECS: usize = 2;
+/// Под какую частоту готовить буфер сырого захвата (частота известна после открытия).
+#[cfg(windows)]
+const RAW_MAX_RATE: usize = 96_000;
 
 /// Счётчики, которые callback обновляет без блокировок.
 #[derive(Debug, Default)]
@@ -30,9 +37,19 @@ pub struct CaptureStats {
     pub glitches: AtomicU64,
 }
 
+/// Чем держим микрофон: пока жив, звук идёт.
+enum Source {
+    Cpal {
+        _stream: cpal::Stream,
+    },
+    #[cfg(windows)]
+    Raw {
+        _mic: jarvis_platform::RawMic,
+    },
+}
+
 pub struct Capture {
-    // Поток держит микрофон, пока жив этот объект.
-    _stream: cpal::Stream,
+    _source: Source,
     consumer: HeapCons<f32>,
     sample_rate: u32,
     device_name: String,
@@ -42,7 +59,65 @@ pub struct Capture {
 impl Capture {
     /// Открывает микрофон: `None` — системный по умолчанию, иначе первое
     /// устройство, в имени которого есть `device` (без учёта регистра).
-    pub fn open(device: Option<&str>) -> Result<Self, AudioError> {
+    /// `raw` — сначала попробовать сырой режим (без шумоподавления и
+    /// эффектов драйвера); не вышло — обычный захват.
+    pub fn open(device: Option<&str>, raw: bool) -> Result<Self, AudioError> {
+        #[cfg(windows)]
+        if raw {
+            match Self::open_raw(device) {
+                Ok(capture) => return Ok(capture),
+                Err(why) => {
+                    tracing::warn!(%why, "сырой режим микрофона недоступен — обычный захват");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = raw;
+        Self::open_cpal(device)
+    }
+
+    #[cfg(windows)]
+    fn open_raw(device: Option<&str>) -> Result<Self, String> {
+        // Частота известна только после открытия, а буфер нужен до него —
+        // берём с запасом (обычно микрофон — 48 кГц).
+        let rb = HeapRb::<f32>::new(RAW_MAX_RATE * BUFFER_SECS);
+        let (mut producer, consumer) = rb.split();
+        let stats = Arc::new(CaptureStats::default());
+        let data_stats = Arc::clone(&stats);
+        let error_stats = Arc::clone(&stats);
+        let mic = jarvis_platform::RawMic::open(
+            device,
+            Box::new(move |samples: &[f32]| {
+                // Как callback cpal: без блокировок и аллокаций.
+                let pushed = producer.push_slice(samples);
+                if pushed < samples.len() {
+                    data_stats
+                        .dropped
+                        .fetch_add((samples.len() - pushed) as u64, Ordering::Relaxed);
+                }
+            }),
+            Box::new(move |why: String| {
+                tracing::error!(%why, "ошибка потока микрофона");
+                error_stats.failed.store(true, Ordering::Release);
+            }),
+        )?;
+        let sample_rate = mic.sample_rate();
+        let device_name = mic.device_name().to_owned();
+        tracing::info!(
+            device = %device_name,
+            rate = sample_rate,
+            "микрофон открыт в сыром режиме (без шумоподавления и эффектов)"
+        );
+        Ok(Self {
+            _source: Source::Raw { _mic: mic },
+            consumer,
+            sample_rate,
+            device_name,
+            stats,
+        })
+    }
+
+    fn open_cpal(device: Option<&str>) -> Result<Self, AudioError> {
         let host = cpal::default_host();
         let device = match device {
             None => host
@@ -85,7 +160,7 @@ impl Capture {
         );
 
         Ok(Self {
-            _stream: stream,
+            _source: Source::Cpal { _stream: stream },
             consumer,
             sample_rate,
             device_name,

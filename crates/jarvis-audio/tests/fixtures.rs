@@ -14,7 +14,7 @@ use jarvis_audio::models::SpeechModels;
 use jarvis_audio::resample::MODEL_RATE;
 use jarvis_audio::speaker::{SpeakerEncoder, Voiceprint};
 use jarvis_audio::vad::{Vad, VadSettings};
-use jarvis_audio::wake::{SherpaWakeWord, WakeMatcher, normalize_words};
+use jarvis_audio::wake::{SherpaWakeWord, WakeMatcher, WakeWordEngine as _, normalize_words};
 use jarvis_audio::wav;
 use jarvis_core::Config;
 
@@ -315,4 +315,49 @@ fn vad_notices_speech_before_first_words() {
         gains[gains.len() / 2],
         gains[0]
     );
+}
+
+/// Ровный шум `db` dBFS (RMS) — фон комнаты для проверок; одинаковый от запуска к запуску.
+fn noise(len: usize, db: f32, seed: &mut u32) -> Vec<f32> {
+    let amplitude = 10f32.powf(db / 20.0) * 3f32.sqrt();
+    (0..len)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 17;
+            *seed ^= *seed << 5;
+            (*seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amplitude
+        })
+        .collect()
+}
+
+/// «Джарвис» после долгого фона: поток, 8–10 с слушавший один шум, слово не
+/// распознавал (замер 2026-10-18: первое «Джарвис» терялось, второе — уже в
+/// новом потоке — срабатывало). Теперь пустой поток сбрасывается раньше.
+#[test]
+#[ignore = "нужны модели: scripts/download-models.ps1"]
+fn wake_word_fires_after_long_background() {
+    let mut engine = engine();
+    let mut missed = Vec::new();
+    for path in fixtures("wake") {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.contains("mid_sentence") {
+            continue; // там «Джарвис» посреди фразы — отзываться не должен
+        }
+        let speech = load16(&path);
+        for lead in [7.5f32, 8.0, 8.5, 9.0, 9.5, 18.5] {
+            let mut seed = 0x2545_f491;
+            let mut audio = noise((lead * MODEL_RATE as f32) as usize, -70.0, &mut seed);
+            let background = noise(speech.len() + MODEL_RATE as usize, -70.0, &mut seed);
+            audio.extend(speech.iter().zip(&background).map(|(s, n)| s + n));
+            audio.extend_from_slice(&background[speech.len()..]);
+            engine.reset();
+            let fired = audio
+                .chunks(jarvis_audio::bench::CHUNK)
+                .any(|chunk| engine.accept(chunk).is_some());
+            if !fired {
+                missed.push(format!("{name} после {lead} с"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "не сработало: {missed:?}");
 }

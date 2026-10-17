@@ -183,6 +183,9 @@ pub struct General {
 pub struct Audio {
     /// `"default"` или часть имени устройства.
     pub input_device: String,
+    /// Брать звук «сырым» — мимо шумоподавления и эффектов драйвера
+    /// (если микрофон так умеет; иначе — обычный захват).
+    pub raw_input: bool,
 }
 
 impl Audio {

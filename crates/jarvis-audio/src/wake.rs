@@ -6,6 +6,7 @@
 //! ([`WakeMatcher`]). Срабатывает по частичному результату — не дожидаясь
 //! конца фразы.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use sherpa_onnx::{OnlineRecognizer, OnlineStream};
@@ -57,7 +58,51 @@ pub struct WakeMatcher {
 /// оказаться «похожими» на слово активации.
 const MIN_WORD_CHARS: usize = 4;
 /// «Почти слово активации» для лога: на столько букв больше допуска.
-const NEAR_EXTRA: usize = 2;
+const NEAR_EXTRA: f32 = 2.0;
+
+/// Пары похожих звуков: так распознаватель путает буквы в «Джарвис»
+/// (журнал 2026-10-14…17: «гарвес» — 36 раз, «джарбес», «жарбес», «гарбис»).
+/// Замена внутри пары стоит полбуквы, остальные правки — букву.
+const SIMILAR_SOUNDS: [(char, char); 8] = [
+    ('ж', 'г'),
+    ('ж', 'з'),
+    ('ж', 'ш'),
+    ('в', 'б'),
+    ('е', 'и'),
+    ('а', 'о'),
+    ('с', 'ц'),
+    ('с', 'з'),
+];
+/// Цели от стольких букв («джарвис») получают полбуквы допуска сверху:
+/// «джарес», «джарбец».
+const LONG_TARGET_CHARS: usize = 7;
+
+fn similar(a: char, b: char) -> bool {
+    SIMILAR_SOUNDS.contains(&(a, b)) || SIMILAR_SOUNDS.contains(&(b, a))
+}
+
+/// Расстояние Левенштейна, в котором замена похожего звука
+/// ([`SIMILAR_SOUNDS`]) стоит 0.5.
+pub fn sound_distance(a: &str, b: &str) -> f32 {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<f32> = (0..=b.len()).map(|j| j as f32).collect();
+    let mut cur = vec![0.0; b.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        cur[0] = (i + 1) as f32;
+        for (j, &cb) in b.iter().enumerate() {
+            let swap = if ca == cb {
+                0.0
+            } else if similar(ca, cb) {
+                0.5
+            } else {
+                1.0
+            };
+            cur[j + 1] = (prev[j] + swap).min(prev[j + 1] + 1.0).min(cur[j] + 1.0);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
 
 impl WakeMatcher {
     pub fn new(words: impl IntoIterator<Item = impl AsRef<str>>, max_distance: usize) -> Self {
@@ -82,11 +127,21 @@ impl WakeMatcher {
         if len < MIN_WORD_CHARS {
             return false;
         }
-        self.targets.iter().any(|t| {
-            // Допуск не больше трети длины слова: для коротких целей — строже.
-            let allowed = self.max_distance.min(t.chars().count() / 3);
-            strsim::levenshtein(word, t) <= allowed
-        })
+        self.targets
+            .iter()
+            .any(|t| sound_distance(word, t) <= self.allowed(t))
+    }
+
+    /// Допуск для цели: не больше трети её длины (для коротких — строже),
+    /// у длинных — на полбуквы больше ([`LONG_TARGET_CHARS`]).
+    fn allowed(&self, target: &str) -> f32 {
+        let len = target.chars().count();
+        let base = self.max_distance.min(len / 3);
+        if base > 0 && len >= LONG_TARGET_CHARS {
+            base as f32 + 0.5
+        } else {
+            base as f32
+        }
     }
 
     /// Слово похоже на слово активации, но не засчитано: отличие на
@@ -96,10 +151,9 @@ impl WakeMatcher {
             .iter()
             .filter(|w| w.chars().count() >= MIN_WORD_CHARS && !self.matches(w))
             .find(|w| {
-                self.targets.iter().any(|t| {
-                    let allowed = self.max_distance.min(t.chars().count() / 3);
-                    strsim::levenshtein(w, t) <= allowed + NEAR_EXTRA
-                })
+                self.targets
+                    .iter()
+                    .any(|t| sound_distance(w, t) <= self.allowed(t) + NEAR_EXTRA)
             })
             .map(String::as_str)
     }
@@ -133,10 +187,12 @@ pub struct SherpaWakeWord {
     /// Слова текущей фразы, которые уже проверены и сработали.
     consumed_words: usize,
     last_text: String,
-    /// Сколько отсчётов принято с создания потока (для времени слова).
-    fed_samples: u64,
-    /// Сколько отсчётов с последнего сброса потока.
+    /// Сколько отсчётов в текущем потоке (с подложенными при сбросе) —
+    /// от них отсчитывается время слова: метки распознавателя идут от
+    /// начала потока.
     stream_samples: u64,
+    /// Последние [`PRIME_SECS`] звука — подкладываются в новый поток.
+    recent: VecDeque<f32>,
     /// Сколько последних отсчётов подряд — тишина.
     quiet_samples: u64,
     /// Самая громкая порция текущей фразы (RMS).
@@ -161,8 +217,8 @@ impl SherpaWakeWord {
             matcher,
             consumed_words: 0,
             last_text: String::new(),
-            fed_samples: 0,
             stream_samples: 0,
+            recent: VecDeque::with_capacity(PRIME_SAMPLES),
             quiet_samples: 0,
             phrase_peak: 0.0,
             phrase_detected: false,
@@ -179,7 +235,9 @@ impl SherpaWakeWord {
         self.reset();
     }
 
-    fn reset_stream(&mut self) {
+    /// `prime` — начать новый поток с последних [`PRIME_SECS`] звука: сброс
+    /// мог прийтись на начало нового слова (см. [`PRIME_SECS`]).
+    fn reset_stream(&mut self, prime: bool) {
         // Новый поток, а не recognizer.reset(): reset в sherpa-onnx не
         // сбрасывает состояние энкодера, и хвост прошлой фразы искажал начало
         // следующей («джарвис» → «орвис» в тестах).
@@ -187,6 +245,11 @@ impl SherpaWakeWord {
         self.consumed_words = 0;
         self.last_text.clear();
         self.stream_samples = 0;
+        if prime {
+            let recent = self.recent.make_contiguous();
+            self.stream.accept_waveform(MODEL_RATE as i32, recent);
+            self.stream_samples = recent.len() as u64;
+        }
         self.phrase_peak = 0.0;
         self.phrase_detected = false;
     }
@@ -234,12 +297,28 @@ pub fn to_db(rms: f32) -> f32 {
     }
 }
 
+/// Сколько последнего звука подкладывать в новый поток при сбросе. Сброс
+/// идёт по тишине, но модель видит речь с задержкой, а тихое начало слова
+/// («дж») ещё может считаться тишиной: без подложки сброс в первые
+/// 100–300 мс слова съедал его начало («джарвис» → «арвис», «рвис» в журнале
+/// 17.10). Хвост законченной фразы сюда не попадает: сброс после неё — через
+/// 0.8 с тишины.
+const PRIME_SECS: f32 = 0.4;
+const PRIME_SAMPLES: usize = (PRIME_SECS * MODEL_RATE as f32) as usize;
+
 /// Уровень (RMS), ниже которого звук считаем тишиной (≈ −46 dBFS).
 pub(crate) const QUIET_RMS: f32 = 0.005;
-/// Сброс на «пустой» тишине — только если поток живёт дольше…
-const IDLE_RESET_SECS: f32 = 10.0;
-/// …и последние столько секунд действительно тихо.
-const QUIET_BEFORE_RESET_SECS: f32 = 0.3;
+/// Поток без слов старше этого сбрасывается на тишине. Поток, долго
+/// слушавший один фон, распознаёт хуже: «Джарвис» после 8–10 с фона
+/// не распознавался вовсе почти в половине случаев, а в свежем потоке — да
+/// (замер 2026-10-18 на записях образца голоса с фоном −70 dBFS). Раньше
+/// сброс ждал правила распознавателя «10 с без слов» — и первое «Джарвис»
+/// часто приходилось на старый поток, а второе — уже на новый.
+const IDLE_RESET_SECS: f32 = 4.0;
+/// Сколько секунд должно быть тихо перед таким сбросом. Больше задержки
+/// модели (слова появляются в тексте через 0.3–0.6 с после звука): иначе
+/// сброс выбросил бы только что сказанное, ещё не распознанное слово.
+const QUIET_BEFORE_RESET_SECS: f32 = 1.0;
 /// Длиннее поток не держим (ограничиваем память распознавателя)…
 const MAX_STREAM_SECS: f32 = 60.0;
 /// …а этот предел — даже если вокруг постоянный шум.
@@ -247,12 +326,13 @@ const HARD_STREAM_SECS: f32 = 180.0;
 
 /// Когда сбрасывать поток распознавателя.
 ///
-/// Встроенное правило sherpa-onnx «2 с тишины без слов» нельзя исполнять
+/// Встроенное правило sherpa-onnx «N с тишины без слов» нельзя исполнять
 /// вслепую: модель видит речь с задержкой, и сброс может прийтись на
 /// первые 100–300 мс нового слова — его начало потеряется («джарвис» →
-/// «орвис»). Поэтому на «пустой» тишине сбрасываем, только когда звук
-/// действительно тихий, а после законченной фразы — сразу (после неё уже
-/// 0.8 с тишины).
+/// «орвис»). Поэтому на «пустой» тишине сбрасываем сами — каждые
+/// [`IDLE_RESET_SECS`], когда звук действительно тихий (начало слова
+/// сохраняет подложка [`PRIME_SECS`]), а после законченной фразы — по
+/// правилу распознавателя (после неё уже 0.8 с тишины).
 pub(crate) fn should_reset(
     endpoint: bool,
     has_text: bool,
@@ -265,10 +345,10 @@ pub(crate) fn should_reset(
     if stream_secs >= MAX_STREAM_SECS && quiet_secs >= QUIET_BEFORE_RESET_SECS {
         return true;
     }
-    if !endpoint {
-        return false;
+    if has_text {
+        return endpoint;
     }
-    has_text || (stream_secs >= IDLE_RESET_SECS && quiet_secs >= QUIET_BEFORE_RESET_SECS)
+    stream_secs >= IDLE_RESET_SECS && quiet_secs >= QUIET_BEFORE_RESET_SECS
 }
 
 pub(crate) fn rms(samples: &[f32]) -> f32 {
@@ -281,7 +361,11 @@ pub(crate) fn rms(samples: &[f32]) -> f32 {
 impl WakeWordEngine for SherpaWakeWord {
     fn accept(&mut self, samples: &[f32]) -> Option<WakeDetection> {
         self.stream.accept_waveform(MODEL_RATE as i32, samples);
-        self.fed_samples += samples.len() as u64;
+        self.recent.extend(samples.iter().copied());
+        if self.recent.len() > PRIME_SAMPLES {
+            let excess = self.recent.len() - PRIME_SAMPLES;
+            self.recent.drain(..excess);
+        }
         while self.recognizer.is_ready(&self.stream) {
             self.recognizer.decode(&self.stream);
         }
@@ -313,7 +397,7 @@ impl WakeWordEngine for SherpaWakeWord {
                 self.consumed_words = words.len();
                 self.phrase_detected = true;
             } else if let Some(index) = found {
-                let now_secs = self.fed_samples as f32 / MODEL_RATE as f32;
+                let now_secs = self.stream_samples as f32 / MODEL_RATE as f32;
                 let started = word_start_secs(&result.tokens, result.timestamps.as_deref(), index)
                     .map(|t| result.start_time.unwrap_or(0.0) + t);
                 detection = Some(WakeDetection {
@@ -337,13 +421,15 @@ impl WakeWordEngine for SherpaWakeWord {
             secs(self.quiet_samples),
         ) {
             self.log_near_miss();
-            self.reset_stream();
+            self.reset_stream(true);
         }
         detection
     }
 
     fn reset(&mut self) {
-        self.reset_stream();
+        // Внешний сброс (пауза, ответ) — прошлый звук не нужен.
+        self.recent.clear();
+        self.reset_stream(false);
     }
 
     fn name(&self) -> &'static str {
@@ -402,6 +488,44 @@ mod tests {
         {
             assert!(m.matches(heard), "{heard} должно сработать");
         }
+    }
+
+    #[test]
+    fn matches_similar_sounds_from_the_log() {
+        // Так распознаватель писал «Джарвис» с первой попытки (журнал 14–17.10).
+        let m = WakeMatcher::new(["джарвис", "жарвис"], 1);
+        for heard in ["гарвес", "джарбес", "жарбес", "гарбис", "джарес", "джарбец"]
+        {
+            assert!(m.matches(heard), "{heard} должно сработать");
+        }
+    }
+
+    #[test]
+    fn similar_sounds_do_not_catch_common_words() {
+        // Самые близкие обычные слова; «сервис» и «старвис» — из записанного образца.
+        let m = WakeMatcher::new(["джарвис", "жарвис", "сервис", "старвис"], 1);
+        for heard in [
+            "сервер",
+            "север",
+            "сейчас",
+            "гарем",
+            "барбос",
+            "дарвин",
+            "жарить",
+            "старик",
+            "старости",
+        ] {
+            assert!(!m.matches(heard), "{heard} не должно сработать");
+        }
+    }
+
+    #[test]
+    fn sound_distance_counts_similar_as_half() {
+        assert_eq!(sound_distance("жарвис", "жарвис"), 0.0);
+        assert_eq!(sound_distance("гарвес", "жарвис"), 1.0);
+        assert_eq!(sound_distance("дарвин", "жарвис"), 2.0);
+        assert_eq!(sound_distance("", "жар"), 3.0);
+        assert_eq!(sound_distance("джарес", "джарвис"), 1.5);
     }
 
     #[test]
@@ -506,19 +630,24 @@ mod tests {
     fn no_reset_on_short_empty_silence() {
         // Тот самый случай: 2 с «тишины», а пользователь уже начал говорить.
         assert!(!should_reset(true, false, 2.0, 0.0));
-        assert!(!should_reset(true, false, 5.0, 1.0));
+        assert!(!should_reset(true, false, 3.0, 1.5));
     }
 
     #[test]
     fn reset_on_long_quiet_silence_only() {
-        assert!(should_reset(true, false, 12.0, 0.5));
+        assert!(should_reset(true, false, 12.0, 1.2));
         assert!(!should_reset(true, false, 12.0, 0.1));
-        assert!(!should_reset(false, false, 12.0, 5.0));
+        // Слово только что кончилось и ещё не распознано — не сбрасывать.
+        assert!(!should_reset(true, false, 12.0, 0.5));
+        // Пустой поток не ждёт правила распознавателя «10 с без слов».
+        assert!(should_reset(false, false, 4.5, 1.5));
+        // Фраза ещё не кончилась — ждём её конца.
+        assert!(!should_reset(false, true, 30.0, 5.0));
     }
 
     #[test]
     fn stream_length_is_bounded() {
-        assert!(should_reset(false, true, 61.0, 0.4));
+        assert!(should_reset(false, true, 61.0, 1.2));
         assert!(!should_reset(false, true, 61.0, 0.0));
         assert!(should_reset(false, true, 181.0, 0.0));
     }

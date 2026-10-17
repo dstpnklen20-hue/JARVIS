@@ -12,9 +12,10 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Дескриптор главного окна для страницы WebView2 (wry).
 raw-window-handle.workspace = true
-# windows (типизированный COM) — громкость (Core Audio API) и вкладки
+# windows (типизированный COM) — громкость и микрофон (Core Audio API) и вкладки
 # браузера (UI Automation); версия та же, что уже тянет cpal.
 windows = { workspace = true, features = [
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_UI_Accessibility",
     "Win32_Media_Audio",
@@ -23,6 +24,7 @@ windows = { workspace = true, features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
