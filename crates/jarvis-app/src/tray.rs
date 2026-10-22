@@ -75,6 +75,10 @@ pub enum UiMsg {
     ShowWindow,
     /// Список команд с разрешениями для вкладки «Команды».
     Commands(serde_json::Value),
+    /// Панель задачи Клоду (`None` — убрать).
+    Task(Option<Box<jarvis_app::task_panel::TaskPanel>>),
+    /// Идущие таймеры.
+    Timers(Vec<jarvis_app::timer::Timer>),
 }
 
 /// Действие пользователя в меню.

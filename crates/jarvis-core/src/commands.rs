@@ -62,6 +62,35 @@ fn default_note_prefix() -> String {
     "- ".to_owned()
 }
 
+fn default_claude_permission_mode() -> String {
+    "bypassPermissions".to_owned()
+}
+
+/// Необратимое, что Клоду нельзя и без вопросов: выкладка в GitHub,
+/// выключение компьютера, форматирование дисков.
+fn default_claude_deny() -> Vec<String> {
+    [
+        "Bash(git push *)",
+        "Bash(shutdown *)",
+        "Bash(format *)",
+        "Bash(diskpart *)",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Режимы разрешений Claude Code (`--permission-mode`).
+pub const CLAUDE_PERMISSION_MODES: &[&str] = &[
+    "default",
+    "acceptEdits",
+    "plan",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
+pub const DEFAULT_CLAUDE_TIMEOUT_MIN: u64 = 30;
+pub const MAX_CLAUDE_TIMEOUT_MIN: u64 = 240;
+
 fn default_reply() -> String {
     Reply::Done.key().to_owned()
 }
@@ -152,6 +181,27 @@ pub enum ActionSpec {
         /// Начало строки («- » — как пункт списка).
         #[serde(default = "default_note_prefix")]
         prefix: String,
+    },
+    /// Выслушать задачу и отдать её Claude Code (`claude -p`) в папке
+    /// `working_dir` — по подписке claude.ai, не по ключу API. Длинная
+    /// диктовка сначала превращается в чёткий промт и подтверждается.
+    /// Только отдельным действием.
+    ClaudeTask {
+        /// Папка, где работает Клод.
+        working_dir: PathBuf,
+        /// Предел времени задачи, минуты (1–240); по умолчанию 30.
+        timeout_min: Option<u64>,
+        /// Модель Claude Code («sonnet», «opus», «haiku» или полное имя);
+        /// нет — модель из ваших настроек Claude Code.
+        model: Option<String>,
+        /// Режим разрешений Claude Code; по умолчанию `bypassPermissions`
+        /// (без вопросов — ваш выбор 2026-10-22).
+        #[serde(default = "default_claude_permission_mode")]
+        permission_mode: String,
+        /// Запреты Claude Code (`--disallowedTools`) — от необратимого;
+        /// пустой список — без запретов.
+        #[serde(default = "default_claude_deny")]
+        deny: Vec<String>,
     },
     /// Спросить голосом (WAV из папки пакета) и ждать ответа: ответ из
     /// `choices` выполняет команду с этим id — со своим разрешением.
@@ -267,6 +317,21 @@ impl ActionSpec {
             ActionSpec::DictateNote { title, .. } => format!(
                 "выслушает и допишет строкой в заметку Google Keep «{title}» (откроет её в Firefox)"
             ),
+            ActionSpec::ClaudeTask {
+                working_dir,
+                timeout_min,
+                permission_mode,
+                ..
+            } => format!(
+                "выслушает задачу и отдаст её Claude Code в папке {} ({}, по подписке, не дольше {} мин)",
+                working_dir.display(),
+                if permission_mode == "bypassPermissions" {
+                    "без ограничений"
+                } else {
+                    permission_mode.as_str()
+                },
+                timeout_min.unwrap_or(DEFAULT_CLAUDE_TIMEOUT_MIN)
+            ),
             ActionSpec::Ask { file, choices } => format!(
                 "спросит ({}) и по ответу выполнит: {}",
                 file.display(),
@@ -282,6 +347,12 @@ impl ActionSpec {
                 .collect::<Vec<_>>()
                 .join(", затем "),
         }
+    }
+
+    /// Только голосом: нейросеть такую команду не вызывает (задачу Клоду
+    /// диктует человек, а не модель).
+    pub fn voice_only(&self) -> bool {
+        matches!(self, ActionSpec::ClaudeTask { .. })
     }
 
     /// Все строки действия, в которые можно подставлять слоты.
@@ -910,6 +981,57 @@ fn validate_action(
             }
             if prefix.chars().any(char::is_control) || prefix.chars().count() > 10 {
                 return Err("dictate_note: prefix — до 10 символов, без управляющих".into());
+            }
+            Ok(())
+        }
+        ActionSpec::ClaudeTask {
+            working_dir,
+            timeout_min,
+            model,
+            permission_mode,
+            deny,
+        } => {
+            if in_sequence {
+                return Err("claude_task: только отдельным действием".into());
+            }
+            no_slots_in_path(&working_dir.to_string_lossy())?;
+            if !working_dir.is_absolute() || !working_dir.is_dir() {
+                return Err(format!(
+                    "claude_task: working_dir — нужна существующая папка с полным путём, {} не подходит",
+                    working_dir.display()
+                ));
+            }
+            if let Some(t) = timeout_min
+                && !(1..=MAX_CLAUDE_TIMEOUT_MIN).contains(t)
+            {
+                return Err(format!(
+                    "claude_task: timeout_min — от 1 до {MAX_CLAUDE_TIMEOUT_MIN} минут"
+                ));
+            }
+            if let Some(m) = model
+                && (m.is_empty()
+                    || m.len() > 64
+                    || !m
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c)))
+            {
+                return Err(format!(
+                    "claude_task: model «{m}» — имя модели латиницей (sonnet, opus, haiku или полное)"
+                ));
+            }
+            if !CLAUDE_PERMISSION_MODES.contains(&permission_mode.as_str()) {
+                return Err(format!(
+                    "claude_task: permission_mode «{permission_mode}» — одно из: {}",
+                    CLAUDE_PERMISSION_MODES.join(", ")
+                ));
+            }
+            if let Some(bad) = deny
+                .iter()
+                .find(|d| d.trim().is_empty() || d.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "claude_task: deny — пустое правило или управляющие символы: «{bad}»"
+                ));
             }
             Ok(())
         }
@@ -1985,5 +2107,89 @@ type = \"dictate_note\"
 title = \"Идеи\"",
         );
         fails(&r, "только отдельным действием");
+    }
+
+    fn claude_action(dir: &Path, extra: &str) -> String {
+        format!(
+            "type = \"claude_task\"\nworking_dir = '{}'\n{extra}",
+            dir.display()
+        )
+    }
+
+    #[test]
+    fn claude_task_defaults_and_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let r = one(d, r#""дай задачу клоду""#, "", &claude_action(d, ""));
+        ok(&r);
+        let command = &r.commands[0];
+        match &command.action {
+            ActionSpec::ClaudeTask {
+                timeout_min,
+                model,
+                permission_mode,
+                deny,
+                ..
+            } => {
+                assert_eq!(*timeout_min, None);
+                assert_eq!(*model, None);
+                assert_eq!(permission_mode, "bypassPermissions");
+                assert!(deny.iter().any(|d| d.contains("git push")), "{deny:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let summary = command.action.summary();
+        assert!(summary.contains("без ограничений"), "{summary}");
+        assert!(summary.contains("30 мин"), "{summary}");
+
+        let r = one(
+            d,
+            r#""дай задачу клоду""#,
+            "",
+            &claude_action(
+                d,
+                "timeout_min = 10\nmodel = \"sonnet\"\npermission_mode = \"plan\"\ndeny = []",
+            ),
+        );
+        ok(&r);
+        assert!(r.commands[0].action.summary().contains("plan"));
+
+        let bad = |extra: &str, needle: &str| {
+            fails(
+                &one(d, r#""дай задачу клоду""#, "", &claude_action(d, extra)),
+                needle,
+            )
+        };
+        bad("timeout_min = 0", "timeout_min");
+        bad("timeout_min = 241", "timeout_min");
+        bad("model = \"сонет\"", "model");
+        bad("model = \"a b\"", "model");
+        bad("permission_mode = \"yolo\"", "permission_mode");
+        bad("deny = [\" \"]", "deny");
+        bad("unknown = 1", "unknown");
+
+        // Папки нет или путь относительный.
+        fails(
+            &one(
+                d,
+                r#""дай задачу клоду""#,
+                "",
+                "type = \"claude_task\"\nworking_dir = 'нет/такой'",
+            ),
+            "working_dir",
+        );
+        // В цепочке — нельзя.
+        fails(
+            &one(
+                d,
+                r#""дай задачу клоду""#,
+                "",
+                &format!(
+                    "type = \"sequence\"\n[[command.action.steps]]\n{}",
+                    claude_action(d, "")
+                ),
+            ),
+            "только отдельным действием",
+        );
     }
 }

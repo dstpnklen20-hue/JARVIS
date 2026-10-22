@@ -5,6 +5,7 @@ mod answer_window;
 mod app_window;
 mod autostart;
 mod browser;
+mod child;
 mod dialog;
 mod event_loop;
 mod hotkey;
@@ -17,12 +18,14 @@ mod power;
 mod process;
 mod stop;
 mod system;
+mod toast;
 
 pub use actions::{MediaKey, media_key, open_url};
 pub use answer_window::{AnswerStatus, AnswerView, AnswerWindow, LogoPainter, show_answer_window};
 pub use app_window::{AppWindow, AppWindowSpec, open_app_window, use_per_monitor_dpi};
 pub use autostart::{autostart_command, set_autostart};
 pub use browser::{activate_browser_tab, close_app, focus_app, focus_browser, process_running};
+pub use child::{LineWait, PipedChild, spawn_in_console, spawn_piped};
 pub use dialog::{DialogButton, DialogHandle, DialogSpec, show_dialog};
 pub use event_loop::{
     LoopEvent, Waker, current_waker, install_ctrl_handler, notify_shutdown_complete,
@@ -40,6 +43,7 @@ pub use stop::{
     StopSignal, create_show_signal, create_stop_signal, send_show_signal, send_stop_signal,
 };
 pub use system::{ProcessUsage, is_elevated, os_info, process_usage};
+pub use toast::{Toast, ToastApp, show_toast};
 
 fn last_error(call: &'static str) -> crate::PlatformError {
     crate::PlatformError::Win32 {

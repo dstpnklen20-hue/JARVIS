@@ -75,6 +75,17 @@ pub const BUILTIN_DIALOG_OFF: &str = "builtin:dialog_off";
 pub const BUILTIN_SLEEP: &str = "builtin:sleep";
 /// Закрыть окно с ответом нейросети.
 pub const BUILTIN_CLOSE_ANSWER: &str = "builtin:close_answer";
+/// Задача Клоду: как идёт, отменить, открыть сессию в Claude Desktop.
+pub const BUILTIN_CLAUDE_STATUS: &str = "builtin:claude_status";
+pub const BUILTIN_CLAUDE_CANCEL: &str = "builtin:claude_cancel";
+pub const BUILTIN_CLAUDE_OPEN: &str = "builtin:claude_open";
+/// Таймер: поставить (длительность — слот `seconds`, разбор в
+/// [`crate::timer::parse_set`]), сколько осталось, отменить.
+pub const BUILTIN_TIMER_SET: &str = "builtin:timer_set";
+pub const BUILTIN_TIMER_STATUS: &str = "builtin:timer_status";
+pub const BUILTIN_TIMER_CANCEL: &str = "builtin:timer_cancel";
+/// Слот длительности таймера, секунды.
+pub const TIMER_SLOT: &str = "seconds";
 
 const BUILTINS: &[(&str, &[&str])] = &[
     (
@@ -111,6 +122,55 @@ const BUILTINS: &[(&str, &[&str])] = &[
             "убери ответ",
             "убери окно",
             "скрой ответ",
+        ],
+    ),
+    (
+        BUILTIN_CLAUDE_STATUS,
+        &[
+            "как там задача",
+            "как там клод",
+            "что с задачей",
+            "как дела у клода",
+            "статус задачи",
+        ],
+    ),
+    (
+        BUILTIN_CLAUDE_CANCEL,
+        &[
+            "отмени задачу",
+            "отмени задачу клода",
+            "останови задачу",
+            "останови клода",
+        ],
+    ),
+    (
+        BUILTIN_CLAUDE_OPEN,
+        &[
+            "покажи задачу",
+            "покажи задачу клода",
+            "открой задачу клода",
+        ],
+    ),
+    (
+        BUILTIN_TIMER_STATUS,
+        &[
+            "сколько осталось",
+            "сколько осталось на таймере",
+            "сколько осталось до таймера",
+            "сколько времени осталось",
+            "как там таймер",
+            "что с таймером",
+        ],
+    ),
+    (
+        BUILTIN_TIMER_CANCEL,
+        &[
+            "отмени таймер",
+            "отмени таймеры",
+            "выключи таймер",
+            "останови таймер",
+            "сбрось таймер",
+            "убери таймер",
         ],
     ),
     (
@@ -285,6 +345,9 @@ impl CommandResolver {
         if command.is_empty() {
             return Resolution::Empty;
         }
+        if let Some(timer) = self.timer(text) {
+            return timer;
+        }
         let id = |i: usize| self.ids.get(i).cloned().unwrap_or_default();
         match self.matcher.find(&command) {
             MatchResult::Matched(c) => match self.accept_slots(c.command, &c.slots) {
@@ -308,6 +371,27 @@ impl CommandResolver {
                 best: best.map(|c| (id(c.command), c.score)),
             },
         }
+    }
+
+    /// «Поставь таймер на пять минут»: вся фраза — зачин и длительность.
+    /// Числа берутся из полной нормализации (цифры не теряются).
+    fn timer(&self, text: &str) -> Option<Resolution> {
+        let normalized = jarvis_nlu::normalize(text);
+        let words: Vec<&str> = normalized
+            .split_whitespace()
+            .filter(|w| !self.wake.matches(w))
+            .collect();
+        let secs = crate::timer::parse_set(&words)?;
+        if !(crate::timer::MIN_SECS..=crate::timer::MAX_SECS).contains(&secs) {
+            return Some(Resolution::OutOfRange {
+                id: BUILTIN_TIMER_SET.to_owned(),
+            });
+        }
+        Some(Resolution::Command {
+            id: BUILTIN_TIMER_SET.to_owned(),
+            score: 1.0,
+            slots: SlotValues::from([(TIMER_SLOT.to_owned(), secs.to_string())]),
+        })
     }
 
     /// Проверка значений слотов по манифесту и замена на подстановку.
@@ -351,6 +435,7 @@ pub fn hotword_phrases(registry: &Registry, wake_words: &[String]) -> Vec<String
         .chain(choices)
         .chain(wake_words.iter().cloned())
         .chain(builtin)
+        .chain(crate::timer::HOTWORDS.iter().map(|s| (*s).to_owned()))
         .map(|p| normalize_words(&p).join(" "))
         .filter(|p| {
             !p.is_empty()
@@ -543,6 +628,90 @@ mod tests {
         }
     }
 
+    /// Фразы задачи Клоду (как в личном пакете) не путаются ни с командами
+    /// проекта («открой клод»), ни со встроенными «как там задача» и т. п.
+    #[test]
+    fn claude_task_phrases_resolve_apart_from_builtins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = registry();
+        // Личный пакет (не в git) — убрать: тест одинаков на любой копии.
+        r.commands.retain(|c| c.pack != "my");
+        r.add_manifest(
+            &dir.path().join("command.toml"),
+            &format!(
+                "pack = \"claude_test\"\nversion = 1\n[[command]]\nid = \"claude_task_test\"\n\
+                 phrases = [\"дай задачу клоду\", \"задача для клода\", \"поручи клоду\", \
+                 \"скажи клоду\", \"дай задание клоду\"]\ndescription = \"d\"\n\
+                 [command.action]\ntype = \"claude_task\"\nworking_dir = '{}'\n",
+                dir.path().display()
+            ),
+        );
+        let resolver = CommandResolver::new(&r, WakeMatcher::new(["джарвис"], 1), &nlu());
+        let id = |text: &str| match resolver.resolve(text) {
+            Resolution::Command { id, .. } => id,
+            other => panic!("«{text}»: {other:?}"),
+        };
+        for phrase in [
+            "джарвис дай задачу клоду",
+            "задача для клода",
+            "поручи клоду",
+            "скажи клоду",
+            "дай задание клоду",
+        ] {
+            assert_eq!(id(phrase), "claude_task_test", "{phrase}");
+        }
+        assert_eq!(id("как там задача"), BUILTIN_CLAUDE_STATUS);
+        assert_eq!(id("как там клод"), BUILTIN_CLAUDE_STATUS);
+        assert_eq!(id("отмени задачу"), BUILTIN_CLAUDE_CANCEL);
+        assert_eq!(id("останови клода"), BUILTIN_CLAUDE_CANCEL);
+        assert_eq!(id("покажи задачу"), BUILTIN_CLAUDE_OPEN);
+        assert_eq!(id("открой задачу клода"), BUILTIN_CLAUDE_OPEN);
+        assert_eq!(id("открой клод"), "app_claude");
+        assert_eq!(id("открой диспетчер задач"), "app_task_manager");
+    }
+
+    #[test]
+    fn timer_phrases_resolve_to_builtins_with_seconds() {
+        let r = resolver();
+        let timer = |text: &str| match r.resolve(text) {
+            Resolution::Command { id, slots, .. } if id == BUILTIN_TIMER_SET => {
+                slots.get(TIMER_SLOT).cloned().unwrap_or_default()
+            }
+            other => panic!("«{text}»: {other:?}"),
+        };
+        assert_eq!(timer("Джарвис, поставь таймер на пять минут"), "300");
+        assert_eq!(timer("таймер на полчаса"), "1800");
+        assert_eq!(timer("засеки полторы минуты"), "90");
+        assert_eq!(
+            r.resolve("таймер на ноль минут"),
+            Resolution::OutOfRange {
+                id: BUILTIN_TIMER_SET.into()
+            }
+        );
+        assert_eq!(
+            r.resolve("таймер на двадцать пять часов"),
+            Resolution::OutOfRange {
+                id: BUILTIN_TIMER_SET.into()
+            }
+        );
+        // Со слотом — без раннего решения по частичному тексту.
+        assert_eq!(
+            r.instant("таймер на пять минут", &r.resolve("таймер на пять минут")),
+            None
+        );
+        assert_eq!(id("сколько осталось на таймере"), BUILTIN_TIMER_STATUS);
+        assert_eq!(id("как там таймер"), BUILTIN_TIMER_STATUS);
+        assert_eq!(id("отмени таймер"), BUILTIN_TIMER_CANCEL);
+        assert_eq!(id("останови таймер"), BUILTIN_TIMER_CANCEL);
+        assert_eq!(id("отмени задачу"), BUILTIN_CLAUDE_CANCEL);
+        assert_eq!(id("как там задача"), BUILTIN_CLAUDE_STATUS);
+        // Начало без длительности — не таймер.
+        assert!(!matches!(
+            r.resolve("поставь таймер"),
+            Resolution::Command { ref id, .. } if id == BUILTIN_TIMER_SET
+        ));
+    }
+
     #[test]
     fn spoken_phrase_has_no_placeholders() {
         let r = registry();
@@ -590,6 +759,9 @@ mod tests {
         assert_eq!(id("джарвис режим сна"), BUILTIN_SLEEP);
         assert_eq!(id("закрой ответ"), BUILTIN_CLOSE_ANSWER);
         assert_eq!(id("убери окно"), BUILTIN_CLOSE_ANSWER);
+        assert_eq!(id("джарвис как там задача"), BUILTIN_CLAUDE_STATUS);
+        assert_eq!(id("отмени задачу клода"), BUILTIN_CLAUDE_CANCEL);
+        assert_eq!(id("покажи задачу клода"), BUILTIN_CLAUDE_OPEN);
     }
 
     #[test]

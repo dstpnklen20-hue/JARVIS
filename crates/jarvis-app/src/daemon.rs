@@ -31,7 +31,10 @@ use jarvis_core::root::project_path;
 use jarvis_platform::LoopEvent;
 use serde_json::json;
 
-use crate::core::{Core, CoreMsg, CoreParams, VoiceSetup};
+use crate::core::{Core, CoreMsg, CoreParams, PanelAction, VoiceSetup};
+
+/// Сторона значка уведомлений, пикселей.
+const TOAST_ICON_SIZE: u32 = 64;
 use crate::hearing;
 use crate::main_window::{MainWindow, PageMsg, WindowModel};
 use crate::settings::{self, SettingsForm};
@@ -152,6 +155,19 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
     let wake_matcher = hearing.matcher.clone();
     let voice = voice_setup(root, &config);
     let elevated = jarvis_platform::is_elevated().unwrap_or(false);
+    // Значок уведомлений Windows — реактор в .ico (перерисовывается при запуске).
+    let toast_icon = resolve(root, &config.paths.data).join("jarvis.ico");
+    let toast_icon = match jarvis_app::notify::write_icon(
+        &toast_icon,
+        &crate::tray::answer_logo(TOAST_ICON_SIZE),
+        TOAST_ICON_SIZE,
+    ) {
+        Ok(()) => Some(toast_icon),
+        Err(e) => {
+            tracing::warn!(error = %e, "значок уведомлений не записан — будут без значка");
+            None
+        }
+    };
     let params = CoreParams {
         settings: PipelineSettings {
             device: config.audio.input_device_name().map(str::to_owned),
@@ -172,6 +188,7 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
         wake_matcher,
         voice,
         elevated,
+        toast_icon,
         ui: ui_tx,
         waker,
     };
@@ -221,6 +238,14 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                     model.mic = Some(name);
                     if let Some(w) = &window {
                         w.update(&model.state_update());
+                    }
+                }
+                // Отправляется окну в свой срок (ниже) — не чаще 4 раз в секунду.
+                UiMsg::Task(task) => model.set_task(task),
+                UiMsg::Timers(timers) => {
+                    model.timers = timers;
+                    if let Some(w) = &window {
+                        w.update(&model.timers_update());
                     }
                 }
             }
@@ -281,6 +306,22 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                     PageMsg::TogglePause => {
                         let _ = core_tx.send(CoreMsg::TogglePause);
                     }
+                    PageMsg::Task { action } => {
+                        let action = match action.as_str() {
+                            "cancel" => Some(PanelAction::ClaudeCancel),
+                            "confirm" => Some(PanelAction::ClaudeConfirm(true)),
+                            "refuse" => Some(PanelAction::ClaudeConfirm(false)),
+                            "open" => Some(PanelAction::ClaudeOpen),
+                            "hide" => Some(PanelAction::ClaudeHide),
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            let _ = core_tx.send(CoreMsg::Panel(action));
+                        }
+                    }
+                    PageMsg::TimerCancel { id } => {
+                        let _ = core_tx.send(CoreMsg::Panel(PanelAction::TimerCancel(id)));
+                    }
                     PageMsg::PickProgram => {
                         if let Some(path) = w.pick_program() {
                             w.update(&json!({ "picked": path.display().to_string() }));
@@ -301,6 +342,9 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
             if let Some(resources) = model.resources_due(now) {
                 w.update(&resources);
             }
+            if let Some(task) = model.task_update_due(now) {
+                w.update(&task);
+            }
             let (mic, output) = (
                 jarvis_audio::level::MIC.get(),
                 jarvis_audio::level::OUTPUT.get(),
@@ -315,7 +359,11 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
         };
         match action {
             Some(MenuAction::OpenWindow) => match &window {
-                Some(w) => w.bring_to_front(),
+                Some(w) => {
+                    w.bring_to_front();
+                    // «Покажи задачу» — панель задачи на главной странице.
+                    w.update(&json!({ "tab": "home" }));
+                }
                 None => match MainWindow::open(&webview_dir) {
                     Ok(w) => {
                         tracing::info!("главное окно открыто");

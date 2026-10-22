@@ -11,16 +11,26 @@ use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use jarvis_actions::{ActionError, CancelToken, NoteTarget, Outcome, Question, Sound, System};
+use jarvis_actions::{
+    ActionError, CancelToken, ClaudeTarget, NoteTarget, Outcome, Question, Sound, System,
+};
 use jarvis_app::answer::{SpeechQueue, thinking_cue_due};
 use jarvis_app::brain::{Brain, BrainEvent, Failure, ModelFactory, slot_values, tool_commands};
+use jarvis_app::claude_task::{
+    self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
+};
+use jarvis_app::notify;
 use jarvis_app::resolver::{
-    BUILTIN_CLOSE_ANSWER, BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS,
-    BUILTIN_RELOAD_COMMANDS, BUILTIN_SLEEP, BUILTIN_STOP, CommandResolver, EXACT_SCORE,
-    EarlyDecider, Resolution, hotword_phrases, is_builtin, is_dialog_pair, spoken_phrase,
+    BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
+    BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_RELOAD_COMMANDS,
+    BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS,
+    CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases,
+    is_builtin, is_dialog_pair, spoken_phrase,
 };
 use jarvis_app::speech::{self, Speech, SpeechEvent};
 use jarvis_app::system::PlatformSystem;
+use jarvis_app::task_panel::{Stage, TaskPanel};
+use jarvis_app::timer::{self, Timers};
 use jarvis_audio::pack::{DayPart, VoicePack};
 use jarvis_audio::pipeline::{MuteGate, Pipeline, PipelineEvent, PipelineSettings, WakeEvent};
 use jarvis_audio::player::Player;
@@ -85,6 +95,11 @@ pub enum CoreMsg {
     NoteReady(Result<(), String>),
     /// Надиктованное записано в заметку (или нет — почему).
     NoteDone(Result<(), String>),
+    /// Задача Клоду: промт составлен, ход задачи.
+    Claude {
+        generation: u64,
+        event: ClaudeMsg,
+    },
     TogglePause,
     EmergencyStop,
     ForgetPermissions,
@@ -98,7 +113,28 @@ pub enum CoreMsg {
         id: String,
         value: String,
     },
+    /// Кнопки панелей главного окна (задача Клоду, таймеры).
+    Panel(PanelAction),
     Shutdown,
+}
+
+/// Кнопка на главной странице окна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelAction {
+    ClaudeCancel,
+    /// Ответ на «Запускаю, сэр?» кнопкой.
+    ClaudeConfirm(bool),
+    /// Открыть сессию законченной задачи в Claude Code.
+    ClaudeOpen,
+    /// Убрать законченную задачу с панели.
+    ClaudeHide,
+    TimerCancel(u64),
+}
+
+/// События задачи Клоду из её потоков.
+pub enum ClaudeMsg {
+    Refined(Result<Refined, TaskEnd>),
+    Runner(RunnerEvent),
 }
 
 /// Всё, что ядру нужно для старта.
@@ -117,6 +153,8 @@ pub struct CoreParams {
     pub voice: Option<VoiceSetup>,
     /// Запущены от администратора — предупредить голосом (раздел 2.5 ТЗ).
     pub elevated: bool,
+    /// Значок для уведомлений Windows (.ico); `None` — без значка.
+    pub toast_icon: Option<PathBuf>,
     pub ui: Sender<UiMsg>,
     pub waker: Waker,
 }
@@ -228,7 +266,7 @@ struct Heard {
 /// [`NOTE_MIN_WAIT`]) → ещё [`NOTE_SETTLE`] → «Слушаю, сэр» → диктовка →
 /// [`DICTATION_PAUSE`] тишины → запись → «Записал, сэр».
 struct Dictation {
-    target: NoteTarget,
+    target: DictationTarget,
     started: Instant,
     /// Заметка готова — когда сказать «Слушаю, сэр».
     listen_at: Option<Instant>,
@@ -241,6 +279,61 @@ struct Dictation {
     /// Когда человек последний раз говорил.
     heard_at: Option<Instant>,
     commit_at: Option<Instant>,
+}
+
+/// Куда идёт надиктованное.
+enum DictationTarget {
+    Note(NoteTarget),
+    Claude(ClaudeRequest),
+}
+
+/// «Дай задачу Клоду»: где выполнять и как команда получила разрешение
+/// (для журнала итога задачи).
+struct ClaudeRequest {
+    target: ClaudeTarget,
+    command: String,
+    note: PermissionNote,
+    answered_by: Option<AnswerSource>,
+}
+
+/// Задача Клоду — от диктовки до итога. Одновременно — одна.
+struct ClaudeJob {
+    generation: u64,
+    request: ClaudeRequest,
+    /// Что надиктовали.
+    dictation: String,
+    /// Что уходит Клоду (после Haiku — чёткий промт).
+    prompt: String,
+    /// Коротко — для озвучки и уведомлений.
+    summary: String,
+    plan: NotifyPlan,
+    phase: ClaudePhase,
+}
+
+enum ClaudePhase {
+    /// Haiku составляет промт; `confirm` — потом спросить «Запускаю?».
+    Refining { confirm: bool, cancel: CancelToken },
+    /// Спросили «Запускаю, сэр?» — ждём ответ.
+    Confirming { asked: Instant },
+    /// Ответили «да» — сейчас запустится.
+    Approved,
+    Running {
+        cancel: CancelToken,
+        clock: StatusClock,
+        session_id: Option<String>,
+        activity: Option<String>,
+    },
+}
+
+/// Сколько ждать ответа на «Запускаю, сэр?» (с самим вопросом).
+const CLAUDE_CONFIRM_WAIT: Duration = Duration::from_secs(14);
+
+/// Сообщение о задаче голосом — ждёт, пока Джарвис свободен.
+enum VoiceNote {
+    /// Фраза и чем её заменить без синтеза.
+    Text(String, Option<Reply>),
+    /// «Клод работает уже N минут» — время считается в момент речи.
+    Status,
 }
 
 /// Не меньше стольких секунд ждать открытия заметки (браузер, страница Keep).
@@ -379,6 +472,22 @@ pub struct Core {
     /// Окно с вопросом и ответом (`llm.show_window`) и когда его закрыть.
     text_window: Option<AnswerWindow>,
     text_window_close_at: Option<Instant>,
+    /// Задача Клоду (одна) и номер последней: события старой — в никуда.
+    claude: Option<ClaudeJob>,
+    claude_generation: u64,
+    /// Сообщения о задаче голосом, ждущие, пока Джарвис освободится.
+    claude_voice: VecDeque<VoiceNote>,
+    /// Сессия последней задачи и её папка — «покажи задачу».
+    claude_last: Option<(String, PathBuf)>,
+    /// Ход последней задачи для главного окна.
+    task_panel: Option<TaskPanel>,
+    timers: Timers,
+    /// Сработавшие таймеры, ждущие сигнала (фраза после сигнала).
+    alarms: VecDeque<String>,
+    /// Сигнал прозвучал — эта фраза следом.
+    alarm_speech: Option<String>,
+    alarm_clip: Clip,
+    toast_icon: Option<PathBuf>,
 }
 
 impl Core {
@@ -475,6 +584,16 @@ impl Core {
             llm_tool: RefCell::new(None),
             text_window: None,
             text_window_close_at: None,
+            claude: None,
+            claude_generation: 0,
+            claude_voice: VecDeque::new(),
+            claude_last: None,
+            task_panel: None,
+            timers: Timers::default(),
+            alarms: VecDeque::new(),
+            alarm_speech: None,
+            alarm_clip: timer::alarm_clip(),
+            toast_icon: p.toast_icon,
         })
     }
 
@@ -494,6 +613,7 @@ impl Core {
                     self.set_permission(&id, &value);
                     self.send_window_commands();
                 }
+                Ok(CoreMsg::Panel(action)) => self.on_panel(action),
                 Ok(CoreMsg::ReloadCommands) => {
                     let ok = self.reload_commands("трей");
                     self.play(if ok { Reply::Done } else { Reply::Failed });
@@ -503,6 +623,7 @@ impl Core {
                 Ok(CoreMsg::Brain(event)) => self.on_brain(event),
                 Ok(CoreMsg::NoteReady(result)) => self.on_note_ready(result),
                 Ok(CoreMsg::NoteDone(result)) => self.on_note_done(result),
+                Ok(CoreMsg::Claude { generation, event }) => self.on_claude(generation, event),
                 Ok(CoreMsg::Pipeline(event)) => self.on_pipeline(event),
                 Ok(CoreMsg::ActionDone { generation, result }) => {
                     self.on_action_done(generation, result)
@@ -517,6 +638,8 @@ impl Core {
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close();
         }
+        // Выход — задача Клоду завершается (и сама — Job Object закроется с процессом).
+        self.cancel_claude("выход");
         self.player.stop();
         // Pipeline при удалении останавливает поток и освобождает микрофон.
     }
@@ -535,6 +658,8 @@ impl Core {
         self.tick_answer(now);
         self.next_llm_command(now);
         self.tick_dictation(now);
+        self.tick_claude(now);
+        self.tick_timers(now);
         if self.text_window_close_at.is_some_and(|at| now >= at) {
             self.text_window_close_at = None;
             if let Some(window) = self.text_window.take() {
@@ -630,6 +755,18 @@ impl Core {
     }
 
     fn on_wake(&mut self, wake: WakeEvent) {
+        // Диктовка и «Запускаю, сэр?»: «Джарвис» — часть сказанного (указание
+        // Джарвису в задаче Клоду, «Джарвис, да»), а не новый разговор — без
+        // «Да, сэр» посреди фразы, слово остаётся в тексте.
+        let dictating = self
+            .dictation
+            .as_ref()
+            .is_some_and(|d| d.listening.is_some());
+        if (dictating || self.claude_confirming()) && matches!(self.state, State::Listening { .. })
+        {
+            tracing::info!(heard = %wake.heard, "«Джарвис» внутри диктовки — не прерываю");
+            return;
+        }
         let answering = matches!(
             self.state,
             State::Idle
@@ -713,6 +850,24 @@ impl Core {
                     PermissionReply::Never => Answer::Never,
                 };
                 self.answer(answer, AnswerSource::Voice);
+            }
+            return;
+        }
+
+        // «Запускаю, сэр?» — ждём только «да» или «нет».
+        if self.claude_confirming() && matches!(self.state, State::Listening { .. }) {
+            if !t.text.trim().is_empty() {
+                self.send_ui(UiMsg::Heard(t.text.clone()));
+                self.apply(Event::UserSpeaking);
+            }
+            if t.is_final
+                && let Some(reply) = parse_reply(&t.text)
+            {
+                tracing::info!(text = %t.text, ?reply, "задача Клоду — ответ на «Запускаю?»");
+                self.on_claude_confirm(matches!(
+                    reply,
+                    PermissionReply::Yes | PermissionReply::Always
+                ));
             }
             return;
         }
@@ -855,6 +1010,26 @@ impl Core {
             // Молча, как выполненная команда: дальше — ожидание следующей.
             self.apply(Event::Question);
             self.apply(Event::ActionFinished { reply: None });
+            return;
+        }
+        if id == BUILTIN_TIMER_SET || id == BUILTIN_TIMER_STATUS || id == BUILTIN_TIMER_CANCEL {
+            let result = self.timer_builtin(&id, &heard.slots);
+            let approval = Approval {
+                heard,
+                note: PermissionNote::Builtin,
+                answered_by: None,
+            };
+            self.write_journal(&approval, &id, result, None);
+            return;
+        }
+        if id == BUILTIN_CLAUDE_STATUS || id == BUILTIN_CLAUDE_CANCEL || id == BUILTIN_CLAUDE_OPEN {
+            let approval = Approval {
+                heard,
+                note: PermissionNote::Builtin,
+                answered_by: None,
+            };
+            let result = self.claude_builtin(&id);
+            self.write_journal(&approval, &id, result, None);
             return;
         }
         if id == BUILTIN_RELOAD_COMMANDS {
@@ -1186,6 +1361,15 @@ impl Core {
                         self.start_dictation(target);
                         return;
                     }
+                    Outcome::ClaudeTask(target) => {
+                        self.start_claude_dictation(ClaudeRequest {
+                            target,
+                            command: running.id.clone(),
+                            note: running.approval.note,
+                            answered_by: running.approval.answered_by,
+                        });
+                        return;
+                    }
                     Outcome::Play(sound) => {
                         self.play_sound(&sound);
                         None
@@ -1231,7 +1415,7 @@ impl Core {
             ))));
         }
         self.dictation = Some(Dictation {
-            target,
+            target: DictationTarget::Note(target),
             started: Instant::now(),
             listen_at: None,
             listening: None,
@@ -1336,16 +1520,23 @@ impl Core {
         if text.trim().is_empty() {
             return;
         }
+        let target = match d.target {
+            DictationTarget::Note(target) => target,
+            DictationTarget::Claude(request) => {
+                self.submit_claude(text.trim().to_owned(), request);
+                return;
+            }
+        };
         let line = format!(
             "{}{} — {}",
-            d.target.prefix,
+            target.prefix,
             jarvis_core::journal::note_stamp(),
             text.trim()
         );
-        tracing::info!(note = %d.target.title, chars = line.chars().count(), "диктовка — записываю в заметку");
+        tracing::info!(note = %target.title, chars = line.chars().count(), "диктовка — записываю в заметку");
         self.apply(Event::Question);
         let events = self.events.clone();
-        let NoteTarget { url, title, .. } = d.target;
+        let NoteTarget { url, title, .. } = target;
         let spawned = std::thread::Builder::new()
             .name("jarvis-note".into())
             .spawn(move || {
@@ -1378,6 +1569,688 @@ impl Core {
                 });
             }
         }
+    }
+
+    // ---------- задача Клоду ----------
+
+    /// «Дай задачу Клоду»: занят — сказать; иначе «Слушаю, сэр» через полсекунды
+    /// и диктовка (как у заметки, только без браузера).
+    fn start_claude_dictation(&mut self, request: ClaudeRequest) {
+        if self.claude.is_some() {
+            tracing::info!("задача Клоду уже идёт — новую не принимаю");
+            self.say_or(Some(Reply::Failed), "Клод ещё занят прошлой задачей, сэр.");
+            self.apply(Event::ActionFinished { reply: None });
+            return;
+        }
+        if ClaudeCli::locate().is_none() {
+            tracing::error!("Claude Code (claude.exe) не найден — задачу не принять");
+            self.say_or(Some(Reply::Failed), "Не нашёл Claude Code, сэр.");
+            self.apply(Event::ActionFinished { reply: None });
+            return;
+        }
+        tracing::info!(dir = %request.target.working_dir.display(), "задача Клоду — слушаю задачу");
+        let now = Instant::now();
+        self.dictation = Some(Dictation {
+            target: DictationTarget::Claude(request),
+            started: now,
+            listen_at: Some(now + NOTE_SETTLE),
+            listening: None,
+            ignore_upto: None,
+            parts: Vec::new(),
+            heard_at: None,
+            commit_at: None,
+        });
+    }
+
+    /// Задача надиктована: короткую — сразу Клоду, длинную (или с
+    /// указаниями Джарвису) — сначала в промт.
+    fn submit_claude(&mut self, text: String, request: ClaudeRequest) {
+        // «гарвес», «джарбес» — это «Джарвис»: так Haiku узнает указания ему.
+        let (text, mentions) =
+            claude_task::mark_wake_words(&text, |w| self.wake_matcher.matches(w));
+        let submission = claude_task::plan_submission(&text, mentions);
+        tracing::info!(
+            words = claude_task::word_count(&text),
+            mentions,
+            ?submission,
+            "задача Клоду — надиктовано"
+        );
+        self.claude_generation += 1;
+        self.task_panel = Some(TaskPanel::new(&text, Instant::now()));
+        let mut job = ClaudeJob {
+            generation: self.claude_generation,
+            request,
+            summary: claude_task::clip(&text, 80),
+            prompt: text.clone(),
+            dictation: text,
+            plan: NotifyPlan::default(),
+            phase: ClaudePhase::Approved,
+        };
+        self.apply(Event::Question);
+        match submission {
+            Submission::Direct => {
+                self.claude = Some(job);
+                self.launch_claude();
+            }
+            Submission::Refine { confirm } => {
+                let cancel = CancelToken::default();
+                let dir = job.request.target.working_dir.clone();
+                let dictation = job.dictation.clone();
+                let generation = job.generation;
+                job.phase = ClaudePhase::Refining {
+                    confirm,
+                    cancel: cancel.clone(),
+                };
+                self.claude = Some(job);
+                self.update_panel(|p| p.set_stage(Stage::Refining, Instant::now()));
+                self.say_or(None, "Формирую задачу, сэр.");
+                let events = self.events.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("jarvis-claude-refine".into())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        let result = match ClaudeCli::locate() {
+                            Some(cli) => catch_unwind(AssertUnwindSafe(|| {
+                                claude_task::refine(&cli, &dir, &dictation, &cancel)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err(TaskEnd::Failed("составление промта: паника".into()))
+                            }),
+                            None => Err(TaskEnd::Failed("claude.exe не найден".into())),
+                        };
+                        tracing::info!(
+                            ms = started.elapsed().as_millis() as u64,
+                            ok = result.is_ok(),
+                            "задача Клоду — промт"
+                        );
+                        let _ = events.send(CoreMsg::Claude {
+                            generation,
+                            event: ClaudeMsg::Refined(result),
+                        });
+                    });
+                if let Err(e) = spawned {
+                    let _ = self.events.send(CoreMsg::Claude {
+                        generation,
+                        event: ClaudeMsg::Refined(Err(TaskEnd::Failed(format!(
+                            "не удалось запустить поток: {e}"
+                        )))),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Запустить задачу (состояние — «выполняется»): «Передаю Клоду, сэр»,
+    /// дальше Джарвис свободен, задача идёт в своём потоке.
+    fn launch_claude(&mut self) {
+        let Some(cli) = ClaudeCli::locate() else {
+            if let Some(job) = self.claude.take() {
+                self.journal_claude(&job, "failed", Some("claude.exe не найден".into()));
+            }
+            self.update_panel(|p| {
+                p.not_started("Claude Code (claude.exe) не найден", Instant::now())
+            });
+            self.say_or(Some(Reply::Failed), "Не нашёл Claude Code, сэр.");
+            self.apply(Event::ActionFinished { reply: None });
+            return;
+        };
+        let Some(job) = self.claude.as_mut() else {
+            return;
+        };
+        let cancel = CancelToken::default();
+        job.phase = ClaudePhase::Running {
+            cancel: cancel.clone(),
+            clock: StatusClock::new(Instant::now(), job.plan.every),
+            session_id: None,
+            activity: None,
+        };
+        let target = job.request.target.clone();
+        let prompt = job.prompt.clone();
+        let name = claude_task::session_name(&job.summary);
+        let generation = job.generation;
+        tracing::info!(
+            summary = %job.summary,
+            prompt_chars = prompt.chars().count(),
+            mode = %target.permission_mode,
+            model = target.model.as_deref().unwrap_or("по умолчанию"),
+            timeout_min = target.timeout.as_secs() / 60,
+            plan = ?job.plan,
+            "задача Клоду — запускаю"
+        );
+        let summary = job.summary.clone();
+        self.update_panel(|p| {
+            p.set_text(&summary, &prompt);
+            p.set_stage(Stage::Starting, Instant::now());
+        });
+        let events = self.events.clone();
+        let spawned = std::thread::Builder::new()
+            .name("jarvis-claude-task".into())
+            .spawn(move || {
+                let send = |event: RunnerEvent| {
+                    let _ = events.send(CoreMsg::Claude {
+                        generation,
+                        event: ClaudeMsg::Runner(event),
+                    });
+                };
+                let end = catch_unwind(AssertUnwindSafe(|| {
+                    claude_task::run_task(&cli, &target, &prompt, &name, &cancel, &mut |e| send(e))
+                }))
+                .unwrap_or_else(|_| TaskEnd::Failed("задача: паника".into()));
+                send(RunnerEvent::Finished(end));
+            });
+        if let Err(e) = spawned {
+            let _ = self.events.send(CoreMsg::Claude {
+                generation,
+                event: ClaudeMsg::Runner(RunnerEvent::Finished(TaskEnd::Failed(format!(
+                    "не удалось запустить поток: {e}"
+                )))),
+            });
+        }
+        self.say_or(Some(Reply::Done), "Передаю Клоду, сэр.");
+        self.apply(Event::ActionFinished { reply: None });
+    }
+
+    fn on_claude(&mut self, generation: u64, event: ClaudeMsg) {
+        let Some(job) = self.claude.as_mut().filter(|j| j.generation == generation) else {
+            return; // задачу уже отменили
+        };
+        match event {
+            ClaudeMsg::Refined(result) => {
+                let ClaudePhase::Refining { confirm, .. } = job.phase else {
+                    return;
+                };
+                match result {
+                    Ok(refined) => {
+                        job.prompt = refined.prompt;
+                        job.summary = refined.summary;
+                        if let Some(plan) = refined.notify {
+                            job.plan = plan;
+                        }
+                        tracing::info!(summary = %job.summary, plan = ?job.plan, confirm, "задача Клоду — промт готов");
+                        let (summary, prompt) = (job.summary.clone(), job.prompt.clone());
+                        if let Some(panel) = self.task_panel.as_mut() {
+                            panel.set_text(&summary, &prompt);
+                        }
+                        let Some(job) = self.claude.as_mut() else {
+                            return;
+                        };
+                        if !confirm {
+                            job.phase = ClaudePhase::Approved;
+                            self.launch_claude();
+                            return;
+                        }
+                        job.phase = ClaudePhase::Confirming {
+                            asked: Instant::now(),
+                        };
+                        let question = format!("{} Запускаю, сэр?", sentence(&job.summary));
+                        let body = claude_task::clip(&job.prompt, 600);
+                        self.update_panel(|p| p.set_stage(Stage::Confirming, Instant::now()));
+                        self.claude_toast("Задача для Клода — запускаю?".into(), body, true);
+                        if !self.speak(question, Purpose::Notice) {
+                            self.play(Reply::Ask);
+                        }
+                        self.apply(Event::Asked);
+                    }
+                    Err(end) => {
+                        tracing::warn!(?end, "задача Клоду — промт не составлен");
+                        self.update_panel(|p| p.finish(&end, Instant::now()));
+                        if let Some(job) = self.claude.take() {
+                            self.journal_claude(&job, end.result(), Some(format!("{end:?}")));
+                            let (title, body) = claude_task::finish_toast(&end, &job.summary);
+                            self.claude_toast(title, body, false);
+                        }
+                        match end {
+                            TaskEnd::NotSubscription(_) => self.say_or(
+                                Some(Reply::Failed),
+                                &claude_task::finish_speech(&end, Duration::ZERO),
+                            ),
+                            _ => self
+                                .say_or(Some(Reply::Failed), "Не удалось составить задачу, сэр."),
+                        }
+                        self.apply(Event::ActionFinished { reply: None });
+                    }
+                }
+            }
+            ClaudeMsg::Runner(RunnerEvent::Started { session_id }) => {
+                tracing::info!(session = ?session_id, "задача Клоду — Клод приступил");
+                let has_session = session_id.is_some();
+                if let ClaudePhase::Running { session_id: s, .. } = &mut job.phase {
+                    s.clone_from(&session_id);
+                }
+                if let Some(id) = session_id {
+                    self.claude_last = Some((id, job.request.target.working_dir.clone()));
+                }
+                let (summary, start_voice) = (job.summary.clone(), job.plan.start_voice);
+                // Claude Code иногда повторяет начало (лог 2026-10-22: через 7 мин) —
+                // сообщать только о первом.
+                let first = self
+                    .task_panel
+                    .as_ref()
+                    .is_none_or(|p| p.stage() != Stage::Running);
+                self.update_panel(|p| p.started(has_session, Instant::now()));
+                if !first {
+                    return;
+                }
+                self.claude_toast(
+                    "Клод начал задачу".into(),
+                    format!("{summary}\nХод — в окне Джарвиса («покажи задачу»)"),
+                    true,
+                );
+                if start_voice {
+                    self.claude_voice.push_back(VoiceNote::Text(
+                        "Клод приступил к задаче, сэр.".into(),
+                        None,
+                    ));
+                }
+            }
+            ClaudeMsg::Runner(RunnerEvent::Activity(what)) => {
+                tracing::debug!(%what, "задача Клоду — ход");
+                if let ClaudePhase::Running { activity, .. } = &mut job.phase {
+                    *activity = Some(what.clone());
+                }
+                self.update_panel(|p| p.activity(&what, Instant::now()));
+            }
+            ClaudeMsg::Runner(RunnerEvent::Said(text)) => {
+                tracing::debug!(chars = text.chars().count(), "задача Клоду — Клод пишет");
+                self.update_panel(|p| p.said(&text, Instant::now()));
+            }
+            ClaudeMsg::Runner(RunnerEvent::Finished(end)) => {
+                let Some(job) = self.claude.take() else {
+                    return;
+                };
+                let elapsed = match &job.phase {
+                    ClaudePhase::Running { clock, .. } => clock.started().elapsed(),
+                    _ => Duration::ZERO,
+                };
+                tracing::info!(?end, secs = elapsed.as_secs(), "задача Клоду — итог");
+                self.update_panel(|p| p.finish(&end, Instant::now()));
+                if let TaskEnd::Done {
+                    session_id: Some(id),
+                    ..
+                } = &end
+                {
+                    self.claude_last = Some((id.clone(), job.request.target.working_dir.clone()));
+                }
+                let error = match &end {
+                    TaskEnd::Done { .. } => None,
+                    other => Some(format!("{other:?}")),
+                };
+                self.journal_claude(&job, end.result(), error);
+                let (title, body) = claude_task::finish_toast(&end, &job.summary);
+                self.claude_toast(title, body, false);
+                // Отмену голосом уже подтвердила сама команда «отмени задачу».
+                let done = matches!(end, TaskEnd::Done { .. });
+                if !matches!(end, TaskEnd::Cancelled) && (job.plan.finish_voice || !done) {
+                    self.claude_voice.push_back(VoiceNote::Text(
+                        claude_task::finish_speech(&end, job.request.target.timeout),
+                        Some(if done { Reply::Done } else { Reply::Failed }),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Ответ на «Запускаю, сэр?».
+    fn on_claude_confirm(&mut self, yes: bool) {
+        if yes {
+            tracing::info!("задача Клоду — подтверждено");
+            if let Some(job) = self.claude.as_mut() {
+                job.phase = ClaudePhase::Approved;
+            }
+            self.apply(Event::Question);
+            self.launch_claude();
+        } else {
+            tracing::info!("задача Клоду — отказ");
+            if let Some(job) = self.claude.take() {
+                self.journal_claude(&job, "not_executed", Some("отказ голосом".into()));
+            }
+            self.update_panel(|p| p.not_started("вы отказались", Instant::now()));
+            self.apply(Event::Question);
+            self.apply(Event::ActionFinished {
+                reply: Some(Reply::Denied),
+            });
+        }
+    }
+
+    fn claude_confirming(&self) -> bool {
+        self.claude
+            .as_ref()
+            .is_some_and(|j| matches!(j.phase, ClaudePhase::Confirming { .. }))
+    }
+
+    /// Задача ещё не запущена (промт, вопрос) — забыть.
+    fn drop_unstarted_claude(&mut self, why: &str) {
+        if self
+            .claude
+            .as_ref()
+            .is_some_and(|j| !matches!(j.phase, ClaudePhase::Running { .. }))
+            && let Some(job) = self.claude.take()
+        {
+            tracing::info!(why, "задача Клоду не запущена");
+            if let ClaudePhase::Refining { cancel, .. } = &job.phase {
+                cancel.cancel();
+            }
+            self.journal_claude(&job, "not_executed", Some(why.to_owned()));
+            self.update_panel(|p| p.not_started(why, Instant::now()));
+        }
+    }
+
+    /// Отменить задачу, если идёт (итог придёт из её потока). `true` — было что отменять.
+    fn cancel_claude(&mut self, why: &str) -> bool {
+        match self.claude.as_ref().map(|j| &j.phase) {
+            Some(ClaudePhase::Running { cancel, .. }) => {
+                tracing::info!(why, "задача Клоду — отменяю");
+                cancel.cancel();
+                true
+            }
+            Some(_) => {
+                self.drop_unstarted_claude(why);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn tick_claude(&mut self, now: Instant) {
+        // Пока ждём ответ на «Запускаю?» — не отпускать ожидание.
+        if let Some(ClaudeJob {
+            phase: ClaudePhase::Confirming { asked },
+            ..
+        }) = &self.claude
+            && now.duration_since(*asked) < CLAUDE_CONFIRM_WAIT
+            && matches!(self.state, State::Listening { .. })
+        {
+            self.apply(Event::UserSpeaking);
+        }
+        // Статус по расписанию: уведомление сразу, голос — в очередь.
+        let mut status = None;
+        if let Some(job) = self.claude.as_mut()
+            && let ClaudePhase::Running {
+                clock, activity, ..
+            } = &mut job.phase
+            && clock.due(now)
+        {
+            status = Some((
+                claude_task::status_toast(clock.started().elapsed(), activity.as_deref()),
+                job.plan.periodic_voice,
+            ));
+        }
+        if let Some(((title, body), voice)) = status {
+            tracing::info!(%title, %body, "задача Клоду — статус");
+            self.claude_toast(title, body, true);
+            if voice
+                && !self
+                    .claude_voice
+                    .iter()
+                    .any(|n| matches!(n, VoiceNote::Status))
+            {
+                self.claude_voice.push_back(VoiceNote::Status);
+            }
+        }
+        // Голосом — только когда Джарвис свободен: сначала ваше, потом статус.
+        let free = self.state == State::Idle
+            && self.speaking.is_none()
+            && !self.gate.is_muted()
+            && self.answer.is_none()
+            && self.dictation.is_none();
+        if free && let Some(note) = self.claude_voice.pop_front() {
+            let (text, fallback) = match note {
+                VoiceNote::Text(text, fallback) => (text, fallback),
+                VoiceNote::Status => match &self.claude {
+                    Some(ClaudeJob {
+                        phase: ClaudePhase::Running { clock, .. },
+                        ..
+                    }) => (claude_task::status_speech(clock.started().elapsed()), None),
+                    _ => return, // задача уже кончилась — итог скажется сам
+                },
+            };
+            tracing::info!(%text, "задача Клоду — говорю");
+            self.say_or(fallback, &text);
+        }
+    }
+
+    /// «Как там задача», «отмени задачу», «покажи задачу» — без вопросов.
+    fn claude_builtin(&mut self, id: &str) -> &'static str {
+        // Отвечает как выполненная команда: дальше — ожидание следующей.
+        self.apply(Event::Question);
+        let result = if id == BUILTIN_CLAUDE_STATUS {
+            match &self.claude {
+                Some(ClaudeJob {
+                    phase:
+                        ClaudePhase::Running {
+                            clock, activity, ..
+                        },
+                    summary,
+                    ..
+                }) => {
+                    let elapsed = clock.started().elapsed();
+                    let (title, body) = claude_task::status_toast(elapsed, activity.as_deref());
+                    let text = format!(
+                        "Клод работает уже {}. Задача: {}",
+                        claude_task::minutes_phrase(elapsed.as_secs() / 60),
+                        sentence(summary)
+                    );
+                    self.claude_toast(title, body, true);
+                    self.say_or(Some(Reply::Done), &text);
+                    "ok"
+                }
+                _ => {
+                    self.say_or(Some(Reply::Done), "Задач у Клода нет, сэр.");
+                    "nothing"
+                }
+            }
+        } else if id == BUILTIN_CLAUDE_CANCEL {
+            if self.cancel_claude("голосом") {
+                self.say_or(Some(Reply::Done), "Отменяю задачу, сэр.");
+                "ok"
+            } else {
+                self.say_or(Some(Reply::Done), "Задач у Клода нет, сэр.");
+                "nothing"
+            }
+        } else if self.task_panel.is_some() {
+            // Ход задачи (и итог) — в главном окне; оттуда же — сессия в Claude Code.
+            tracing::info!("задача Клоду — показываю окно");
+            self.send_ui(UiMsg::ShowWindow);
+            self.say_or(Some(Reply::Done), "Показываю, сэр.");
+            "ok"
+        } else {
+            match (self.claude_last.clone(), ClaudeCli::locate()) {
+                (Some((session, dir)), Some(cli)) => match cli.open_session(&session, &dir) {
+                    Ok(()) => {
+                        tracing::info!(%session, "задача Клоду — открываю сессию в Claude Code");
+                        self.say_or(Some(Reply::Done), "Открываю задачу, сэр.");
+                        "ok"
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "не открыл сессию задачи");
+                        self.play(Reply::Failed);
+                        "failed"
+                    }
+                },
+                _ => {
+                    self.say_or(Some(Reply::Done), "Задач у Клода ещё не было, сэр.");
+                    "nothing"
+                }
+            }
+        };
+        self.apply(Event::ActionFinished { reply: None });
+        result
+    }
+
+    /// Изменить панель задачи и показать окну.
+    fn update_panel(&mut self, change: impl FnOnce(&mut TaskPanel)) {
+        let Some(panel) = self.task_panel.as_mut() else {
+            return;
+        };
+        change(panel);
+        let snapshot = Box::new(panel.clone());
+        self.send_ui(UiMsg::Task(Some(snapshot)));
+    }
+
+    fn show_timers(&self) {
+        self.send_ui(UiMsg::Timers(self.timers.list().to_vec()));
+    }
+
+    /// Кнопки главной страницы окна.
+    fn on_panel(&mut self, action: PanelAction) {
+        tracing::info!(?action, "кнопка в окне");
+        match action {
+            PanelAction::ClaudeCancel => {
+                self.cancel_claude("кнопкой в окне");
+            }
+            PanelAction::ClaudeConfirm(yes) => {
+                if self.claude_confirming() {
+                    self.on_claude_confirm(yes);
+                }
+            }
+            PanelAction::ClaudeOpen => {
+                if self.claude.is_none()
+                    && let (Some((session, dir)), Some(cli)) =
+                        (self.claude_last.clone(), ClaudeCli::locate())
+                    && let Err(e) = cli.open_session(&session, &dir)
+                {
+                    tracing::warn!(error = %e, "не открыл сессию задачи");
+                }
+            }
+            PanelAction::ClaudeHide => {
+                if self
+                    .task_panel
+                    .as_ref()
+                    .is_some_and(|p| !p.stage().active())
+                {
+                    self.task_panel = None;
+                    self.send_ui(UiMsg::Task(None));
+                }
+            }
+            PanelAction::TimerCancel(id) => {
+                if self.timers.cancel(id) {
+                    tracing::info!(id, "таймер отменён в окне");
+                    self.show_timers();
+                }
+            }
+        }
+    }
+
+    // ---------- таймеры ----------
+
+    /// «Поставь таймер на …», «сколько осталось», «отмени таймер» — без вопросов.
+    fn timer_builtin(&mut self, id: &str, slots: &SlotValues) -> &'static str {
+        // Отвечает как выполненная команда: дальше — ожидание следующей.
+        self.apply(Event::Question);
+        let now = Instant::now();
+        let result = if id == BUILTIN_TIMER_SET {
+            let secs = slots
+                .get(TIMER_SLOT)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|s| (timer::MIN_SECS..=timer::MAX_SECS).contains(s));
+            match secs.map(|secs| (secs, self.timers.add(secs, now))) {
+                Some((secs, Some(_))) => {
+                    tracing::info!(secs, "таймер поставлен");
+                    self.show_timers();
+                    self.say_or(Some(Reply::Done), &timer::set_speech(secs));
+                    "ok"
+                }
+                Some((_, None)) => {
+                    self.say_or(Some(Reply::Failed), "Сэр, таймеров уже десять.");
+                    "failed"
+                }
+                None => {
+                    self.play(Reply::OutOfRange);
+                    "failed"
+                }
+            }
+        } else if id == BUILTIN_TIMER_STATUS {
+            let left = self.timers.left(now);
+            self.say_or(Some(Reply::Done), &timer::status_speech(&left));
+            if left.is_empty() { "nothing" } else { "ok" }
+        } else {
+            let cancelled = self.timers.cancel_all();
+            tracing::info!(cancelled, "таймеры отменены");
+            self.show_timers();
+            self.say_or(Some(Reply::Done), timer::cancel_speech(cancelled));
+            if cancelled == 0 { "nothing" } else { "ok" }
+        };
+        self.apply(Event::ActionFinished { reply: None });
+        result
+    }
+
+    /// Сработавшие таймеры: уведомление сразу, сигнал и фраза — как только
+    /// Джарвис не слушает и не говорит (в паузе и в диалоге — тоже).
+    fn tick_timers(&mut self, now: Instant) {
+        let fired = self.timers.take_due(now);
+        if !fired.is_empty() {
+            for t in &fired {
+                tracing::info!(secs = t.secs, "таймер сработал");
+                notify::notify(
+                    self.toast_icon.clone(),
+                    "Время вышло".into(),
+                    format!("Таймер на {}", timer::duration_words(t.secs)),
+                    notify::TIMER_TAG,
+                    true,
+                );
+                self.alarms.push_back(timer::fired_speech(t.secs));
+            }
+            self.show_timers();
+        }
+        let free = matches!(
+            self.state,
+            State::Idle | State::Paused | State::FollowUp { .. } | State::Conversation { .. }
+        ) && self.speaking.is_none()
+            && !self.gate.is_muted()
+            && self.answer.is_none()
+            && self.dictation.is_none();
+        if !free {
+            return;
+        }
+        if let Some(text) = self.alarm_speech.take() {
+            self.say_or(None, &text);
+        } else if let Some(text) = self.alarms.pop_front() {
+            match self.player.play_clip(&self.alarm_clip) {
+                Ok(d) => self.muted_for(d),
+                Err(e) => {
+                    tracing::warn!(error = %jarvis_core::error_chain(&e), "сигнал таймера не проиграть");
+                }
+            }
+            // Фраза — после сигнала (пока он звучит, микрофон заглушён).
+            self.alarm_speech = Some(text);
+        }
+    }
+
+    /// Сказать синтезом; нет голоса — ответ из звукового пакета (если задан).
+    fn say_or(&mut self, fallback: Option<Reply>, text: &str) {
+        if !self.speak(text.to_owned(), Purpose::Notice)
+            && let Some(reply) = fallback
+        {
+            self.play(reply);
+        }
+    }
+
+    fn claude_toast(&self, title: String, body: String, silent: bool) {
+        notify::notify(
+            self.toast_icon.clone(),
+            title,
+            body,
+            notify::CLAUDE_TAG,
+            silent,
+        );
+    }
+
+    /// Итог задачи — отдельной записью журнала действий.
+    fn journal_claude(&self, job: &ClaudeJob, result: &'static str, error: Option<String>) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        journal.write(&Entry {
+            time: journal::now(),
+            heard: job.dictation.clone(),
+            command: format!("{}:итог", job.request.command),
+            slots: SlotValues::new(),
+            score: 1.0,
+            permission: job.request.note,
+            answered_by: job.request.answered_by,
+            result,
+            error,
+        });
     }
 
     /// Команда спросила: ждать ответ (как команду после «Джарвис»), затем
@@ -1669,6 +2542,11 @@ impl Core {
 
     fn emergency_stop(&mut self, stop: Stop) {
         tracing::warn!(source = stop.source(), "аварийная остановка");
+        // Горячая клавиша — всё, включая задачу Клоду; «стоп» голосом её не
+        // трогает (для этого «отмени задачу»): им часто прерывают речь.
+        if stop == Stop::Hotkey {
+            self.cancel_claude("аварийная остановка");
+        }
         if let Some(pending) = self.pending.take() {
             let approval = Approval {
                 heard: pending.heard,
@@ -2079,6 +2957,7 @@ impl Core {
                     }
                     self.llm_commands.clear();
                     self.dictation = None;
+                    self.drop_unstarted_claude("аварийная остановка");
                 }
             }
         }
@@ -2100,6 +2979,10 @@ impl Core {
         {
             tracing::info!("диктовка прервана");
             self.dictation = None;
+        }
+        // «Запускаю, сэр?» — только пока ждём ответ: тишина, пауза — не запускать.
+        if self.claude_confirming() && !matches!(self.state, State::Listening { .. }) {
+            self.drop_unstarted_claude("ответа на «Запускаю?» нет");
         }
         // Вопрос команды действует, пока ждём ответ; новое «Джарвис» — новый разговор.
         if !matches!(self.state, State::Listening { .. }) || event == Event::WakeWord {
@@ -2148,6 +3031,16 @@ fn failure_text(failure: &Failure) -> String {
         Failure::Refused => "Боюсь, на это я не отвечу, сэр.".into(),
         Failure::Offline => "Нет связи с сервером, сэр.".into(),
         Failure::Other(why) => format!("Не удалось, сэр ({why})."),
+    }
+}
+
+/// Фраза с точкой в конце (для озвучки пересказа).
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    if text.ends_with(['.', '!', '?', '…']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
     }
 }
 

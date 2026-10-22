@@ -22,6 +22,9 @@ use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilder
 use jarvis_core::commands::Registry;
 use jarvis_core::permissions::{PermissionStore, Verdict};
 
+use jarvis_app::task_panel::TaskPanel;
+use jarvis_app::timer::{Timer, timers_json};
+
 use crate::tray::Indicator;
 
 const PAGE: &str = include_str!("../ui/index.html");
@@ -31,6 +34,8 @@ const BACKGROUND: u32 = 0x05_09_0E;
 const RESOURCES_EVERY: Duration = Duration::from_secs(2);
 /// Громкость для реактора — ~30 раз в секунду.
 const LEVEL_EVERY: Duration = Duration::from_millis(33);
+/// Панель задачи Клоду — не чаще.
+const TASK_EVERY: Duration = Duration::from_millis(250);
 
 /// Сообщение страницы.
 #[derive(Deserialize)]
@@ -66,6 +71,14 @@ pub enum PageMsg {
     Journal,
     /// Щелчок по реактору: пауза / продолжить.
     TogglePause,
+    /// Кнопка панели задачи Клоду: `cancel`, `confirm`, `refuse`, `open`, `hide`.
+    Task {
+        action: String,
+    },
+    /// Крестик у таймера.
+    TimerCancel {
+        id: u64,
+    },
 }
 
 impl PageMsg {
@@ -84,6 +97,8 @@ impl PageMsg {
             PageMsg::PickProgram => "pick_program",
             PageMsg::Journal => "journal",
             PageMsg::TogglePause => "toggle_pause",
+            PageMsg::Task { .. } => "task",
+            PageMsg::TimerCancel { .. } => "timer_cancel",
         }
     }
 }
@@ -102,7 +117,7 @@ impl MainWindow {
         let (icon, icon_size) = crate::tray::window_icon();
         let window = jarvis_platform::open_app_window(&AppWindowSpec {
             title: "Джарвис",
-            size: (470, 680),
+            size: (400, 600),
             min_size: (400, 560),
             background: BACKGROUND,
             icon_rgba: Some((&icon, icon_size)),
@@ -182,6 +197,12 @@ pub struct WindowModel {
     pub indicator: Indicator,
     pub heard: String,
     pub mic: Option<String>,
+    pub task: Option<Box<TaskPanel>>,
+    pub timers: Vec<Timer>,
+    /// Панель задачи изменилась, а окну ещё не отправлена (не чаще
+    /// [`TASK_EVERY`] — Клод бывает быстр).
+    task_dirty: bool,
+    task_due: Instant,
     usage: Option<(Instant, Duration)>,
     usage_due: Instant,
     level_sent: f32,
@@ -194,6 +215,10 @@ impl Default for WindowModel {
             indicator: Indicator::Starting,
             heard: String::new(),
             mic: None,
+            task: None,
+            timers: Vec::new(),
+            task_dirty: false,
+            task_due: Instant::now(),
             usage: None,
             usage_due: Instant::now(),
             level_sent: 0.0,
@@ -206,7 +231,7 @@ impl WindowModel {
     /// Всё для только что загруженной страницы.
     pub fn snapshot(&mut self, config: &Config) -> Value {
         json!({
-            "version": format!("v{}", env!("CARGO_PKG_VERSION")),
+            "version": jarvis_app::version(),
             "state": self.indicator.name(),
             "problem": problem_text(&self.indicator),
             "heard": self.heard,
@@ -215,7 +240,33 @@ impl WindowModel {
                 "ai": ai_status(config),
                 "res": self.resources(),
             },
+            "task": self.task_json(Instant::now()),
+            "timers": timers_json(&self.timers, Instant::now())["timers"],
         })
+    }
+
+    /// Новая панель задачи — уйдёт окну в [`WindowModel::task_due`].
+    pub fn set_task(&mut self, task: Option<Box<TaskPanel>>) {
+        self.task = task;
+        self.task_dirty = true;
+    }
+
+    fn task_json(&self, now: Instant) -> Value {
+        self.task.as_ref().map_or(Value::Null, |t| t.json(now))
+    }
+
+    /// Панель задачи, если изменилась и пора.
+    pub fn task_update_due(&mut self, now: Instant) -> Option<Value> {
+        if !self.task_dirty || now < self.task_due {
+            return None;
+        }
+        self.task_dirty = false;
+        self.task_due = now + TASK_EVERY;
+        Some(json!({ "task": self.task_json(now) }))
+    }
+
+    pub fn timers_update(&self) -> Value {
+        timers_json(&self.timers, Instant::now())
     }
 
     pub fn state_update(&self) -> Value {

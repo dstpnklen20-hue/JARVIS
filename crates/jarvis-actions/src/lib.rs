@@ -128,6 +128,18 @@ pub enum Outcome {
     Ask(Question),
     /// `dictate_note`: выслушать текст и дописать в заметку — дальше ядро.
     Dictate(NoteTarget),
+    /// `claude_task`: выслушать задачу и отдать её Claude Code — дальше ядро.
+    ClaudeTask(ClaudeTarget),
+}
+
+/// Где и как Claude Code выполняет задачу (поля уже проверены манифестом).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeTarget {
+    pub working_dir: PathBuf,
+    pub timeout: Duration,
+    pub model: Option<String>,
+    pub permission_mode: String,
+    pub deny: Vec<String>,
 }
 
 /// Заметка Google Keep, куда дописывать надиктованное.
@@ -374,8 +386,9 @@ pub fn execute(action: &ActionSpec, ctx: &Context<'_>) -> Result<Outcome, Action
                     Outcome::Play(sound) => (ctx.play)(sound),
                     // Вопрос — всегда последний шаг (проверено в манифесте).
                     Outcome::Ask(question) => return Ok(Outcome::Ask(question)),
-                    // В цепочке диктовки не бывает (проверено в манифесте).
+                    // В цепочке диктовки и задачи Клоду не бывает (проверено в манифесте).
                     Outcome::Dictate(target) => return Ok(Outcome::Dictate(target)),
+                    Outcome::ClaudeTask(target) => return Ok(Outcome::ClaudeTask(target)),
                     Outcome::Done => {}
                 }
             }
@@ -406,6 +419,21 @@ pub fn execute(action: &ActionSpec, ctx: &Context<'_>) -> Result<Outcome, Action
             url: url.trim().to_owned(),
             title: title.trim().to_owned(),
             prefix: prefix.clone(),
+        })),
+        ActionSpec::ClaudeTask {
+            working_dir,
+            timeout_min,
+            model,
+            permission_mode,
+            deny,
+        } => Ok(Outcome::ClaudeTask(ClaudeTarget {
+            working_dir: working_dir.clone(),
+            timeout: Duration::from_secs(
+                timeout_min.unwrap_or(jarvis_core::commands::DEFAULT_CLAUDE_TIMEOUT_MIN) * 60,
+            ),
+            model: model.clone(),
+            permission_mode: permission_mode.clone(),
+            deny: deny.clone(),
         })),
         ActionSpec::Ask { file, choices } => Ok(Outcome::Ask(Question {
             sound: ctx.dir.join(file),
@@ -1020,6 +1048,30 @@ mod tests {
             }))
         );
         // Ничего системного действие само не делает — открывает и пишет ядро.
+        assert!(calls(&fake).is_empty());
+    }
+
+    #[test]
+    fn claude_task_hands_target_to_core() {
+        let action = ActionSpec::ClaudeTask {
+            working_dir: r"F:\ClaudeTasks".into(),
+            timeout_min: None,
+            model: Some("sonnet".into()),
+            permission_mode: "bypassPermissions".into(),
+            deny: vec!["Bash(git push *)".into()],
+        };
+        let fake = Fake::default();
+        assert_eq!(
+            run(&action, &fake),
+            Ok(Outcome::ClaudeTask(ClaudeTarget {
+                working_dir: r"F:\ClaudeTasks".into(),
+                timeout: Duration::from_secs(30 * 60),
+                model: Some("sonnet".into()),
+                permission_mode: "bypassPermissions".into(),
+                deny: vec!["Bash(git push *)".into()],
+            }))
+        );
+        // Само действие ничего не запускает — слушает и запускает ядро.
         assert!(calls(&fake).is_empty());
     }
 }

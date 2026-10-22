@@ -86,6 +86,14 @@
   nav button svg { width: 18px; height: 18px; }
   nav button:hover { color: var(--text); background: var(--panel); }
   nav button.active { color: var(--text); box-shadow: inset 0 -2px 0 var(--c); border-radius: 6px 6px 0 0; }
+  /* Узкое окно (по умолчанию 400 px): вкладки без значков, иначе «Настройки» обрезается. */
+  @media (max-width: 460px) {
+    header { gap: 10px; padding: 16px; }
+    nav button svg { display: none; }
+    /* Версия с номером коммита длинная: состояние — второй строкой. */
+    .brand small .sep { display: none; }
+    .brand small em { display: block; }
+  }
 
   main { flex: 1; min-height: 0; position: relative; }
   .page { position: absolute; inset: 0; overflow-y: auto; padding: 18px 22px; display: none; }
@@ -310,6 +318,54 @@
   .ed-buttons { display: flex; gap: 8px; justify-content: flex-end; }
   .ed-buttons .btn.danger { margin-right: auto; }
 
+  /* ---------- главная: таймеры и задача Клоду ---------- */
+  #home.with-task.active { justify-content: flex-start; }
+  #home.with-task .reactor { width: 104px; flex: none; }
+  #home.with-task .state { margin-top: 6px; font-size: 16px; }
+  #home.with-task .heard { margin-top: 2px; }
+  .timers { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 10px; }
+  .timers:empty { display: none; }
+  .timer { display: flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; background: var(--panel);
+           border: 1px solid color-mix(in srgb, var(--c) 40%, var(--line)); border-radius: 14px; }
+  .timer b { font-weight: 600; letter-spacing: .03em; font-variant-numeric: tabular-nums; }
+  .timer small { color: var(--muted); font-size: 11px; }
+  .timer.soon b { color: #f0a030; }
+  .x { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 5px; font-size: 15px; line-height: 1; }
+  .x:hover { color: #ef8a8a; }
+
+  .task { display: none; position: relative; width: 100%; flex: 1; min-height: 0; margin-top: 12px;
+          flex-direction: column; background: var(--panel); border: 1px solid var(--line);
+          border-left: 3px solid var(--tc); border-radius: 8px; overflow: hidden; }
+  #home.with-task .task { display: flex; }
+  .task.active::before { content: ""; position: absolute; top: 0; left: -40%; width: 40%; height: 2px;
+                         background: linear-gradient(90deg, transparent, var(--tc), transparent);
+                         animation: run 1.8s linear infinite; }
+  @keyframes run { to { left: 100%; } }
+  .task-head { display: flex; align-items: baseline; gap: 8px; padding: 9px 8px 3px 12px; }
+  .task-head > b { color: var(--muted); font-size: 12px; letter-spacing: .12em; }
+  .task-stage { color: var(--tc); font-weight: 600; }
+  .task-time { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .task-summary { padding: 0 12px 6px; font-weight: 600; overflow-wrap: anywhere; }
+  .task-prompt { padding: 0 12px 6px; color: var(--muted); font-size: 12px; }
+  .task-prompt summary { cursor: pointer; }
+  .task-prompt div { margin-top: 4px; max-height: 90px; overflow-y: auto; white-space: pre-wrap;
+                     overflow-wrap: anywhere; color: #9fb3c3; user-select: text; }
+  .task-steps { flex: 1; min-height: 48px; overflow-y: auto; padding: 5px 12px; border-top: 1px solid var(--line);
+                user-select: text; }
+  .step { display: grid; grid-template-columns: 40px 1fr; gap: 6px; padding: 2px 0; font-size: 12.5px; color: #9fb3c3; }
+  .step span { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .step div { overflow-wrap: anywhere; }
+  .step.said div { color: var(--text); white-space: pre-wrap; }
+  .step.note { display: block; color: var(--dim); }
+  .task-result { padding: 8px 12px; border-top: 1px solid var(--line); max-height: 38%; overflow-y: auto;
+                 white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+  .task-result:empty { display: none; }
+  .task-result.bad { color: #ef8a8a; }
+  .task-buttons { display: flex; gap: 6px; justify-content: flex-end; padding: 7px 10px; border-top: 1px solid var(--line); }
+  .task-buttons.none { display: none; }
+  .task-steps::-webkit-scrollbar, .task-result::-webkit-scrollbar { width: 6px; }
+  .task-steps::-webkit-scrollbar-thumb, .task-result::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+
   body.no-anim * { transition: none !important; }
 
   /* ---------- макет в браузере ---------- */
@@ -336,7 +392,7 @@
     </svg>
     <div class="brand" data-tab="home">
       <b>JARVIS</b>
-      <small><span id="version">v0.1.0</span> · <em id="brand-state">загрузка</em></small>
+      <small><span id="version">v0.1.0</span><span class="sep"> · </span><em id="brand-state">загрузка</em></small>
     </div>
     <nav>
       <button data-tab="commands" title="Команды">
@@ -395,6 +451,28 @@
       </div>
       <div class="state" id="state">Загружаюсь…</div>
       <div class="heard" id="heard"></div>
+      <div class="timers" id="timers"></div>
+      <div class="task" id="task">
+        <div class="task-head">
+          <b>КЛОД</b>
+          <span class="task-stage" id="task-stage"></span>
+          <span class="task-time" id="task-time"></span>
+          <button class="x" id="task-hide" title="Убрать с главной">×</button>
+        </div>
+        <div class="task-summary" id="task-summary"></div>
+        <details class="task-prompt" id="task-prompt">
+          <summary>Промт для Клода</summary>
+          <div id="task-prompt-text"></div>
+        </details>
+        <div class="task-steps" id="task-steps"></div>
+        <div class="task-result" id="task-result"></div>
+        <div class="task-buttons" id="task-buttons">
+          <button class="btn small" id="task-confirm">Запустить</button>
+          <button class="btn small ghost" id="task-refuse">Не надо</button>
+          <button class="btn small danger" id="task-cancel">Отменить задачу</button>
+          <button class="btn small ghost" id="task-open">Открыть в Claude Code</button>
+        </div>
+      </div>
     </section>
 
     <!-- Команды -->
@@ -687,9 +765,107 @@ const jarvis = {
     if (data.editor) editorReply(data.editor);
     if (data.journal) renderJournal(data.journal);
     if (data.picked) $("ed-path").value = data.picked;
+    if ("task" in data) renderTask(data.task);
+    if (data.timers) renderTimers(data.timers);
   },
 };
 window.jarvis = jarvis;
+
+// ---------- главная: задача Клоду и таймеры ----------
+function clock(secs) {
+  const s = Math.max(0, Math.floor(secs));
+  const two = (n) => String(n).padStart(2, "0");
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`
+                   : `${two(Math.floor(s / 60))}:${two(s % 60)}`;
+}
+const TASK_COLORS = {
+  refining: "#E0A020", starting: "#E0A020", confirming: "#9B51E0", running: "#3d8bfd",
+  done: "#3ccf6e", failed: "#ef5350", timeout: "#ef5350", cancelled: "#8A8F98", not_started: "#8A8F98",
+};
+let task = null, taskAt = 0;
+function renderTask(t) {
+  task = t;
+  taskAt = performance.now();
+  $("home").classList.toggle("with-task", !!t);
+  if (!t) return;
+  const box = $("task");
+  box.style.setProperty("--tc", TASK_COLORS[t.stage] || "var(--c)");
+  box.classList.toggle("active", t.active);
+  $("task-stage").textContent = t.title;
+  $("task-summary").textContent = t.summary;
+  $("task-prompt").hidden = !t.prompt;
+  $("task-prompt-text").textContent = t.prompt || "";
+  const list = $("task-steps");
+  // Прокручено до конца — следить за новыми шагами; читают выше — не дёргать.
+  const follow = list.scrollTop + list.clientHeight >= list.scrollHeight - 12;
+  list.replaceChildren();
+  if (t.dropped) list.appendChild(el("div", "step note", `… и ещё ${t.dropped} шагов раньше`));
+  for (const s of t.steps) {
+    const row = el("div", "step" + (s.said ? " said" : ""));
+    row.appendChild(el("span", null, s.t));
+    row.appendChild(el("div", null, s.text));
+    list.appendChild(row);
+  }
+  if (!t.steps.length) {
+    const wait = { refining: "Составляю чёткий промт…", confirming: "Скажите «да» или нажмите «Запустить».",
+                   starting: "Запускаю Claude Code…", running: "Ждём первых действий Клода…" };
+    list.appendChild(el("div", "step note", wait[t.stage] || "Шагов не было."));
+  }
+  if (follow) list.scrollTop = list.scrollHeight;
+  const result = $("task-result");
+  result.textContent = t.result || t.error || "";
+  result.classList.toggle("bad", !t.result && !!t.error);
+  $("task-confirm").hidden = $("task-refuse").hidden = !t.can_confirm;
+  $("task-cancel").hidden = !t.active || t.can_confirm;
+  $("task-open").hidden = !t.can_open;
+  $("task-buttons").classList.toggle("none", !t.can_confirm && !t.active && !t.can_open);
+  $("task-hide").hidden = t.active;
+  tickTask();
+}
+function tickTask() {
+  if (!task) return;
+  const passed = task.ticking ? (performance.now() - taskAt) / 1000 : 0;
+  $("task-time").textContent = clock(task.elapsed + passed);
+}
+for (const [id, action] of [["task-confirm", "confirm"], ["task-refuse", "refuse"], ["task-cancel", "cancel"],
+                            ["task-open", "open"], ["task-hide", "hide"]]) {
+  $(id).addEventListener("click", () => {
+    send({ type: "task", action });
+    if (!native && action === "hide") renderTask(null);
+  });
+}
+
+let timers = [], timersAt = 0;
+function renderTimers(list) {
+  timers = list;
+  timersAt = performance.now();
+  const box = $("timers");
+  box.replaceChildren();
+  for (const t of list) {
+    const chip = el("div", "timer");
+    chip.title = "Таймер на " + t.label;
+    chip.appendChild(el("b"));
+    chip.appendChild(el("small", null, t.label));
+    const x = el("button", "x", "×");
+    x.title = "Отменить таймер";
+    x.addEventListener("click", () => {
+      send({ type: "timer_cancel", id: t.id });
+      if (!native) renderTimers(timers.filter((o) => o.id !== t.id));
+    });
+    chip.appendChild(x);
+    box.appendChild(chip);
+  }
+  tickTimers();
+}
+function tickTimers() {
+  const passed = performance.now() - timersAt;
+  [...$("timers").children].forEach((chip, i) => {
+    const left = Math.max(0, timers[i].left_ms - passed);
+    chip.querySelector("b").textContent = clock(Math.ceil(left / 1000));
+    chip.classList.toggle("soon", left < 60000);
+  });
+}
+setInterval(() => { tickTask(); tickTimers(); }, 250);
 
 function setState(name, problem) {
   const s = STATES[name] || STATES.idle;
@@ -1016,8 +1192,29 @@ if (native) {
       { when: "13.10 23:11", heard: "нейросеть: тише", command: "media_volume_down", permission: "разрешили всегда (голосом)", result: "выполнено", ok: true },
     ]);
   }
+  if (query.get("timers")) {
+    jarvis.update({ timers: [{ id: 1, label: "5 мин", left_ms: 287000 }, { id: 2, label: "1 ч 30 мин", left_ms: 5300000 }] });
+  }
+  if (query.get("task")) {
+    const steps = [
+      { t: "00:04", text: "Посмотрю, что есть в папке, и создам файл.", said: true },
+      { t: "00:05", text: "ищет в файлах", said: false },
+      { t: "00:07", text: "читает README.md", said: false },
+      { t: "00:12", text: "создаёт привет.txt", said: false },
+      { t: "00:14", text: "выполняет команду: Проверить содержимое файла", said: false },
+    ];
+    const done = query.get("task") === "done";
+    jarvis.update({ task: {
+      stage: done ? "done" : "running", title: done ? "готово" : "работает", active: !done, ticking: !done,
+      elapsed: done ? 16 : 14, summary: "Создать файл привет.txt с приветствием",
+      dictation: "создай файл привет точка тэ икс тэ", prompt: "Создай в текущей папке файл привет.txt с текстом «Привет!».",
+      steps, dropped: 0, result: done ? "Создал привет.txt с текстом «Привет!»." : null, error: null,
+      can_confirm: false, can_open: done,
+    } });
+  }
   if (query.get("state")) {
     document.documentElement.style.setProperty("--level", "0");
+
     document.body.classList.add("no-anim");
   }
   setTimeout(() => demo(query.get("state") || "idle"), query.get("state") ? 0 : 1500);

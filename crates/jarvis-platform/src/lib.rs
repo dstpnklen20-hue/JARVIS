@@ -53,6 +53,14 @@ pub use windows::{
     release_all_keys, run_and_wait, set_volume, spawn_detached,
 };
 
+/// Долгий процесс с построчным выводом (задача Claude Code).
+#[cfg(windows)]
+pub use windows::{LineWait, PipedChild, spawn_in_console, spawn_piped};
+
+/// Уведомления Windows (в углу экрана и в центре уведомлений).
+#[cfg(windows)]
+pub use windows::{Toast, ToastApp, show_toast};
+
 /// Микрофон в сыром режиме WASAPI — без шумоподавления и эффектов драйвера.
 #[cfg(windows)]
 pub use windows::{MicFailed, MicSink, RawMic};
@@ -78,6 +86,8 @@ pub fn acquire_single_instance(name: &str) -> Result<Option<InstanceGuard>, Plat
 pub enum PlatformError {
     #[error("{call} завершился с ошибкой Win32 {code}")]
     Win32 { call: &'static str, code: u32 },
+    #[error("уведомление Windows не показано: {0}")]
+    Toast(String),
     #[error("не поддерживается на этой платформе")]
     Unsupported,
 }

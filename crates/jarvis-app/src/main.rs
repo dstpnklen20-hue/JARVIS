@@ -200,7 +200,7 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
         );
     }
 
-    tracing::info!(root = %root.display(), version = env!("CARGO_PKG_VERSION"), "Джарвис запущен");
+    tracing::info!(root = %root.display(), version = %jarvis_app::version(), "Джарвис запущен");
     warn_if_elevated();
     if config.general.dry_run {
         tracing::warn!("режим dry-run: команды будут распознаваться, но не выполняться");

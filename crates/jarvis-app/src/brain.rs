@@ -278,7 +278,7 @@ pub fn tool_commands(registry: &Registry) -> Vec<ToolCommand> {
     registry
         .commands
         .iter()
-        .filter(|c| c.slots.len() <= 1)
+        .filter(|c| c.slots.len() <= 1 && !c.action.voice_only())
         .map(|c| ToolCommand {
             id: c.id.clone(),
             description: c.description.clone(),
@@ -548,6 +548,29 @@ mod tests {
         assert!(slot_values(command, None).is_err());
         let youtube = registry.get("open_youtube").unwrap();
         assert!(slot_values(youtube, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claude_task_is_not_a_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("p");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("command.toml"),
+            format!(
+                "pack = \"p\"\nversion = 1\n\
+                 [[command]]\nid = \"claude\"\nphrases = [\"дай задачу клоду\"]\ndescription = \"d\"\n\
+                 [command.action]\ntype = \"claude_task\"\nworking_dir = '{}'\n\
+                 [[command]]\nid = \"yt\"\nphrases = [\"открой ютуб\"]\ndescription = \"d\"\n\
+                 [command.action]\ntype = \"open_url\"\nurl = \"https://youtube.com\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let registry = Registry::load(dir.path());
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        let ids: Vec<_> = tool_commands(&registry).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["yt"]);
     }
 
     #[test]

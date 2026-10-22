@@ -423,6 +423,18 @@ url = "https://keep.google.com/u/0/#NOTE/…"   # адрес открытой з
 title = "Идеи"                                # заголовок — по нему находится текст заметки
 prefix = "- "                                 # начало строки (по умолчанию «- »)
 
+# Задача Клоду: «Слушаю, сэр» → диктовка → Claude Code (`claude -p`) в папке —
+# по подписке claude.ai, не по ключу API (нужен Claude Code, вошедший в аккаунт).
+# Больше 5 слов — сначала чёткий промт (Haiku) и «Запускаю, сэр?». Статус —
+# уведомлениями Windows, конец — голосом. Только отдельным действием.
+[command.action]
+type = "claude_task"
+working_dir = 'D:\ClaudeTasks'                # папка для работы Клода (должна быть)
+timeout_min = 30                              # предел, минуты (1–240)
+model = "sonnet"                              # без строки — модель из настроек Claude Code
+permission_mode = "bypassPermissions"         # или default, acceptEdits, plan, auto, dontAsk
+deny = ["Bash(git push *)"]                   # запреты Claude Code (по умолчанию — git push и т. п.)
+
 # Скрипт из папки пакета: .exe, .bat/.cmd, .ps1, .py — ждёт завершения
 [command.action]
 type = "run_script"
