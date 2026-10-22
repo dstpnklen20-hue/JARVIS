@@ -10,7 +10,7 @@
   #error Запускайте через scripts\build-installer.ps1 (нужен /DStage=...)
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef OutputName
   #define OutputName "JarvisSetup"

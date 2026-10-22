@@ -232,6 +232,7 @@ impl WindowModel {
     pub fn snapshot(&mut self, config: &Config) -> Value {
         json!({
             "version": jarvis_app::version(),
+            "version_full": jarvis_app::version_full(),
             "state": self.indicator.name(),
             "problem": problem_text(&self.indicator),
             "heard": self.heard,

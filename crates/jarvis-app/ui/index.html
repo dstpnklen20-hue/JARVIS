@@ -90,9 +90,6 @@
   @media (max-width: 460px) {
     header { gap: 10px; padding: 16px; }
     nav button svg { display: none; }
-    /* Версия с номером коммита длинная: состояние — второй строкой. */
-    .brand small .sep { display: none; }
-    .brand small em { display: block; }
   }
 
   main { flex: 1; min-height: 0; position: relative; }
@@ -392,7 +389,7 @@
     </svg>
     <div class="brand" data-tab="home">
       <b>JARVIS</b>
-      <small><span id="version">v0.1.0</span><span class="sep"> · </span><em id="brand-state">загрузка</em></small>
+      <small><span id="version">v0.4.0</span> · <em id="brand-state">загрузка</em></small>
     </div>
     <nav>
       <button data-tab="commands" title="Команды">
@@ -756,6 +753,7 @@ const jarvis = {
     if ("level" in data) setLevel(data.level);
     if ("heard" in data) $("heard").textContent = data.heard ? `«${data.heard}»` : "";
     if (data.version) $("version").textContent = data.version;
+    if (data.version_full) $("version").title = "Сборка " + data.version_full;
     if (data.status) setStatus(data.status);
     if (data.commands) { commands = data.commands; renderCommands(); }
     if (data.settings) fillSettings(data.settings);
@@ -1139,7 +1137,7 @@ if (native) {
 } else {
   document.body.classList.add("mock");
   jarvis.update({
-    version: "v0.1.0",
+    version: "v0.4.0",
     state: "starting",
     status: {
       mic: { level: "ok", text: "Микрофон (ME6S)" },

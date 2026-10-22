@@ -1822,7 +1822,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jarvis-actions"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "jarvis-core",
  "thiserror 2.0.21",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-app"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-audio"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "jarvis-core",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "jarvis-nlu",
  "serde",
@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-llm"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "keyring",
  "reqwest",
@@ -1903,14 +1903,14 @@ dependencies = [
 
 [[package]]
 name = "jarvis-nlu"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "strsim",
 ]
 
 [[package]]
 name = "jarvis-platform"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.21",

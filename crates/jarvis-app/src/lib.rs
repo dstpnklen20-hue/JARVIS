@@ -16,25 +16,36 @@ pub mod timer;
 /// изменения; пусто — собрано без git (см. `build.rs`).
 pub const COMMIT: &str = env!("JARVIS_COMMIT");
 
-/// «v0.1.0 · 1a2b3c4» — версия для окна, лога и `jarvis --check`.
+/// Версия по номеру выкладки на GitHub (ваша схема, 2026-10-22): первые
+/// две цифры — номер глобального обновления (десятки и единицы), третья —
+/// мини-изменения в нём. 13-е глобальное и 7-е мини — «v1.3.7».
+/// Номер ставится в `Cargo.toml` перед каждой выкладкой.
 pub fn version() -> String {
-    version_label(env!("CARGO_PKG_VERSION"), COMMIT)
+    format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn version_label(version: &str, commit: &str) -> String {
+/// Версия с коммитом сборки — для лога, `jarvis --check` и подсказки в окне.
+pub fn version_full() -> String {
+    with_commit(&version(), COMMIT)
+}
+
+fn with_commit(version: &str, commit: &str) -> String {
     if commit.is_empty() {
-        format!("v{version}")
+        version.to_owned()
     } else {
-        format!("v{version} · {commit}")
+        format!("{version} ({commit})")
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn version_shows_commit_when_known() {
-        assert_eq!(super::version_label("0.1.0", "1a2b3c4"), "v0.1.0 · 1a2b3c4");
-        assert_eq!(super::version_label("0.1.0", ""), "v0.1.0");
-        assert!(super::version().starts_with('v'));
+    fn version_is_release_number_with_commit_aside() {
+        assert_eq!(super::with_commit("v0.4.0", "1a2b3c4"), "v0.4.0 (1a2b3c4)");
+        assert_eq!(super::with_commit("v0.4.0", ""), "v0.4.0");
+        let v = super::version();
+        let parts: Vec<&str> = v.trim_start_matches('v').split('.').collect();
+        assert_eq!(parts.len(), 3, "{v}");
+        assert!(parts.iter().all(|p| p.parse::<u32>().is_ok()), "{v}");
     }
 }

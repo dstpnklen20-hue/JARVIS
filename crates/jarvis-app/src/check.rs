@@ -569,7 +569,7 @@ fn render(header: &str, items: &[Item]) -> String {
         .unwrap_or(0);
     let mut out = format!(
         "Джарвис {} — проверка окружения\n{header}\n\n",
-        jarvis_app::version()
+        jarvis_app::version_full()
     );
     for item in items {
         let pad = width - item.title.chars().count();
