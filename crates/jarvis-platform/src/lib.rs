@@ -48,9 +48,9 @@ pub use windows::{
 /// Системные действия команд: адреса, мультимедиа, процессы, клавиши, питание, громкость.
 #[cfg(windows)]
 pub use windows::{
-    MediaKey, Power, RunEnd, activate_browser_tab, close_app, focus_app, focus_browser,
-    keep_append_line, keep_open_note, media_key, open_url, power, press_keys, process_running,
-    release_all_keys, run_and_wait, set_volume, spawn_detached,
+    ForegroundWindow, MediaKey, Power, RunEnd, activate_browser_tab, close_app, focus_app,
+    focus_browser, foreground_window, keep_append_line, keep_open_note, media_key, open_url, power,
+    press_keys, process_running, release_all_keys, run_and_wait, set_volume, spawn_detached,
 };
 
 /// Долгий процесс с построчным выводом (задача Claude Code).

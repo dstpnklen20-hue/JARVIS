@@ -32,6 +32,7 @@ clap.workspace = true
 rpassword.workspace = true
 cpal.workspace = true
 serde_json.workspace = true
+time.workspace = true
 sherpa-onnx.workspace = true
 tray-icon.workspace = true
 tracing.workspace = true

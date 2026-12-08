@@ -644,6 +644,10 @@
           <label>Показывать ответ в окне</label>
           <span class="switch"><input type="checkbox" id="set-window"><i></i></span>
         </div>
+        <div class="row">
+          <label>Сообщать активное окно<small>заголовок уходит на сервер вместе с вопросом</small></label>
+          <span class="switch"><input type="checkbox" id="set-share-window"><i></i></span>
+        </div>
       </div>
       <div class="group">
         <h3>Система</h3>
@@ -654,6 +658,10 @@
         <div class="row">
           <label>Приветствие при запуске</label>
           <span class="switch"><input type="checkbox" id="set-greet"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Самопроверка при запуске<small>команды, микрофон, голос, ключ</small></label>
+          <select id="set-startup-report"></select>
         </div>
         <div class="row">
           <label>Аварийная остановка<small>горячая клавиша; пусто — без неё</small></label>
@@ -1098,6 +1106,8 @@ function fillSettings(s) {
   $("set-voice-check").checked = s.voice_check;
   options($("set-threshold"), s.thresholds, s.threshold);
   $("set-greet").checked = s.greet;
+  options($("set-startup-report"), s.startup_reports, s.startup_report);
+  $("set-share-window").checked = s.share_window;
   $("set-hotkey").value = s.emergency_stop;
   $("set-dry-run").checked = s.dry_run;
 }
@@ -1116,6 +1126,8 @@ $("save").addEventListener("click", () => send({
   emergency_stop: $("set-hotkey").value,
   dry_run: $("set-dry-run").checked,
   greet: $("set-greet").checked,
+  startup_report: $("set-startup-report").value,
+  share_window: $("set-share-window").checked,
   voice_check: $("set-voice-check").checked,
   threshold: $("set-threshold").value,
 }));
@@ -1173,6 +1185,9 @@ if (native) {
       emergency_stop: "Ctrl+Alt+F12",
       dry_run: false,
       greet: true,
+      startup_reports: [{ value: "always", label: "Вслух — и «в норме», и неполадки" }, { value: "problems", label: "Вслух только неполадки" }, { value: "off", label: "Молча (уведомление)" }],
+      startup_report: "always",
+      share_window: false,
       voice_check: true,
       thresholds: [{ value: "auto", label: "Авто (по образцу)" }, { value: "0.25", label: "Мягко — 0.25" }, { value: "0.50", label: "Строго — 0.50" }],
       threshold: "auto",

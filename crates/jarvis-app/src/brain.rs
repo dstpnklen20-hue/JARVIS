@@ -62,7 +62,11 @@ pub type BrainSink = Box<dyn Fn(BrainEvent) + Send>;
 pub type ModelFactory = Box<dyn Fn() -> Result<Box<dyn LanguageModel>, LlmError> + Send>;
 
 enum BrainRequest {
-    Ask { generation: u64, question: String },
+    Ask {
+        generation: u64,
+        question: String,
+        context: Option<String>,
+    },
     Outcome(ToolOutcome),
     Commands(Vec<ToolCommand>),
     Forget,
@@ -90,10 +94,12 @@ impl Brain {
         Ok(Self { requests, cancel })
     }
 
-    pub fn ask(&self, generation: u64, question: String) {
+    /// `context` — служебные сведения о моменте вопроса ([`question_context`]).
+    pub fn ask(&self, generation: u64, question: String, context: Option<String>) {
         let _ = self.requests.send(BrainRequest::Ask {
             generation,
             question,
+            context,
         });
     }
 
@@ -142,6 +148,7 @@ fn worker(
             BrainRequest::Ask {
                 generation,
                 question,
+                context,
             } => {
                 cancel.store(false, Ordering::Release);
                 let now = Instant::now();
@@ -166,7 +173,7 @@ fn worker(
                 let Some(engine) = model.as_ref() else {
                     continue;
                 };
-                let user = conversation.user_message(&question);
+                let user = conversation.user_message(context.as_deref(), &question);
                 let messages = conversation.request_messages(&user);
                 let mut splitter = SentenceSplitter::default();
                 let mut text = String::new();
@@ -308,8 +315,17 @@ pub fn slot_values(command: &Command, value: Option<&str>) -> Result<SlotValues,
     Ok(slots)
 }
 
+/// Местное время (если пояс не определился — UTC).
+pub fn local_now() -> time::OffsetDateTime {
+    time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+}
+
 /// «13 октября 2026 года» — по местному времени.
 pub fn today() -> String {
+    russian_date(local_now())
+}
+
+fn russian_date(t: time::OffsetDateTime) -> String {
     const MONTHS: [&str; 12] = [
         "января",
         "февраля",
@@ -324,18 +340,61 @@ pub fn today() -> String {
         "ноября",
         "декабря",
     ];
-    let stamp = jarvis_core::journal::now();
-    let mut parts = stamp.get(..10).unwrap_or_default().split('-');
-    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
-        return stamp;
-    };
-    let month = m
-        .parse::<usize>()
-        .ok()
-        .and_then(|m| MONTHS.get(m.wrapping_sub(1)))
+    let month = MONTHS
+        .get(usize::from(u8::from(t.month())).wrapping_sub(1))
         .copied()
-        .unwrap_or(m);
-    format!("{} {month} {y} года", d.trim_start_matches('0'))
+        .unwrap_or_default();
+    format!("{} {month} {} года", t.day(), t.year())
+}
+
+/// Длиннее заголовок окна не передаётся (бывают адреса и пути на сотни символов).
+const WINDOW_TITLE_MAX: usize = 150;
+
+/// Служебные сведения о моменте вопроса — нейросеть получает их отдельным
+/// блоком перед словами пользователя: «[Сейчас вторник, 9 декабря 2026 года,
+/// 21:40. Активное окно: «…» (firefox.exe).]». Окно — `(заголовок, программа)`;
+/// окно самого Джарвиса и окно без заголовка не называются.
+pub fn question_context(now: time::OffsetDateTime, window: Option<(&str, &str)>) -> String {
+    const WEEKDAYS: [&str; 7] = [
+        "понедельник",
+        "вторник",
+        "среда",
+        "четверг",
+        "пятница",
+        "суббота",
+        "воскресенье",
+    ];
+    let weekday = WEEKDAYS
+        .get(usize::from(now.weekday().number_days_from_monday()))
+        .copied()
+        .unwrap_or_default();
+    let mut text = format!(
+        "[Сейчас {weekday}, {}, {:02}:{:02}.",
+        russian_date(now),
+        now.hour(),
+        now.minute()
+    );
+    if let Some((title, exe)) = window {
+        let title: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(WINDOW_TITLE_MAX)
+            .collect();
+        let title = title.trim();
+        let exe = exe.trim();
+        let own = ["jarvis.exe", "jarvisw.exe"]
+            .iter()
+            .any(|j| exe.eq_ignore_ascii_case(j));
+        if !title.is_empty() && !own {
+            text.push_str(&format!(" Активное окно: «{title}»"));
+            if !exe.is_empty() {
+                text.push_str(&format!(" ({exe})"));
+            }
+            text.push('.');
+        }
+    }
+    text.push(']');
+    text
 }
 
 #[cfg(test)]
@@ -452,7 +511,7 @@ mod tests {
             )),
             Ok(turn("Пожалуйста, сэр.", &[])),
         ]);
-        brain.ask(1, "кто такой Тони Старк? и открой ютуб".into());
+        brain.ask(1, "кто такой Тони Старк? и открой ютуб".into(), None);
         let (sentences, commands) = collect(&rx);
         assert_eq!(
             sentences,
@@ -467,7 +526,7 @@ mod tests {
             text: "Выполнено.".into(),
             is_error: false,
         });
-        brain.ask(2, "спасибо".into());
+        brain.ask(2, "спасибо".into(), None);
         let _ = collect(&rx);
         let second = &seen.lock().unwrap()[1];
         assert_eq!(second.len(), 3, "вопрос, ответ, новый вопрос");
@@ -481,7 +540,7 @@ mod tests {
             "Хорошо.",
             &[("t1", json!({"command": "format_c"}))],
         ))]);
-        brain.ask(1, "отформатируй диск".into());
+        brain.ask(1, "отформатируй диск".into(), None);
         let (_, commands) = collect(&rx);
         assert!(commands.unwrap().is_empty());
     }
@@ -495,9 +554,9 @@ mod tests {
                 ..AssistantTurn::default()
             }),
         ]);
-        brain.ask(1, "вопрос".into());
+        brain.ask(1, "вопрос".into(), None);
         assert_eq!(collect(&rx).1.unwrap_err(), Failure::Offline);
-        brain.ask(2, "другой вопрос".into());
+        brain.ask(2, "другой вопрос".into(), None);
         assert_eq!(collect(&rx).1.unwrap_err(), Failure::Refused);
     }
 
@@ -513,7 +572,7 @@ mod tests {
             }),
         )
         .unwrap();
-        brain.ask(1, "вопрос".into());
+        brain.ask(1, "вопрос".into(), None);
         assert_eq!(collect(&rx).1.unwrap_err(), Failure::NoKey);
     }
 
@@ -578,5 +637,55 @@ mod tests {
         let t = today();
         assert!(t.ends_with(" года"), "{t}");
         assert!(t.split(' ').count() == 4, "{t}");
+    }
+
+    #[test]
+    fn question_context_names_weekday_date_and_time() {
+        let t = time::macros::datetime!(2026-12-09 21:05 +4);
+        assert_eq!(
+            question_context(t, None),
+            "[Сейчас среда, 9 декабря 2026 года, 21:05.]"
+        );
+        assert_eq!(
+            question_context(t, Some(("main.rs - VSCodium", "VSCodium.exe"))),
+            "[Сейчас среда, 9 декабря 2026 года, 21:05. Активное окно: «main.rs - VSCodium» (VSCodium.exe).]"
+        );
+        // Понедельник и воскресенье — края таблицы дней недели.
+        assert!(
+            question_context(time::macros::datetime!(2026-12-07 9:00 +4), None)
+                .contains("понедельник")
+        );
+        assert!(
+            question_context(time::macros::datetime!(2026-12-13 9:00 +4), None)
+                .contains("воскресенье")
+        );
+    }
+
+    #[test]
+    fn question_context_skips_own_and_empty_windows_and_cleans_title() {
+        let t = time::macros::datetime!(2026-01-01 0:00 +4);
+        let plain = "[Сейчас четверг, 1 января 2026 года, 00:00.]";
+        assert_eq!(question_context(t, Some(("Джарвис", "jarvis.exe"))), plain);
+        assert_eq!(question_context(t, Some(("  ", "explorer.exe"))), plain);
+        let long = "а\nб".to_owned() + &"х".repeat(500);
+        let text = question_context(t, Some((&long, "")));
+        assert!(text.contains("«аб"), "{text}");
+        assert!(!text.contains('\n'));
+        assert!(text.chars().count() < plain.chars().count() + 180, "{text}");
+        assert!(text.ends_with("».]"), "{text}");
+    }
+
+    #[test]
+    fn context_reaches_the_model_before_the_question() {
+        let (brain, rx, seen) = spawn(vec![Ok(turn("Девять вечера, сэр.", &[]))]);
+        brain.ask(
+            1,
+            "который час".into(),
+            Some("[Сейчас среда, 21:00.]".into()),
+        );
+        let _ = collect(&rx);
+        let first = &seen.lock().unwrap()[0];
+        assert_eq!(first[0]["content"][0]["text"], "[Сейчас среда, 21:00.]");
+        assert_eq!(first[0]["content"][1]["text"], "который час");
     }
 }

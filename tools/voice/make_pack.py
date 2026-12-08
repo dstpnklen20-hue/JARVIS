@@ -6,8 +6,8 @@
 - итог/<дубль>   — out/f5v2_best/<id>.wav (уже обработан);
 - f5v2/<дубль>   — сырой дубль раунда 2, обрабатывается здесь;
 - раунд1/<дубль> — сырой дубль раунда 1 (out/f5), обрабатывается здесь.
-Ответы пакета — по началу id (wake, ok, …); остальное (greeting, goodbye,
-status) — в sounds/jarvis/extra/ для будущих команд `say`.
+Ответы пакета — по началу id (wake, ok, …); остальное (greeting, goodbye)
+— в sounds/jarvis/extra/ для будущих команд `say`.
 «Да, сэр» — отдельный дубль (YES_TAKE): в раунде 2 синтез терял «сэр».
 
 Пакет только для личного использования — в git не попадает (.gitignore).
@@ -34,10 +34,11 @@ OUT = ROOT / "tools" / "voice" / "out"
 PACK = ROOT / "sounds" / "jarvis"
 # Раунд 3 — новые фразы (not_heard, out_of_range, команды); файла может не быть.
 RATINGS = [ROOT / "data" / "оценки_раунд2.txt", ROOT / "data" / "оценки_раунд3.txt"]
-REPLIES = ("wake", "ok", "not_understood", "failed", "ask", "denied", "not_heard", "out_of_range", "thinking", "offline")
+REPLIES = ("wake", "ok", "not_understood", "failed", "ask", "denied", "not_heard", "out_of_range", "thinking", "offline", "all_ok")
 # Фраза, которая по смыслу относится к другому ответу, чем говорит её id:
-# «Простите, сэр, я не расслышал» — ответ на тишину после «Джарвис».
-GROUP_OF = {"not_understood_1": "not_heard"}
+# «Простите, сэр, я не расслышал» — ответ на тишину после «Джарвис»;
+# «Все системы в норме, сэр» — итог самопроверки при запуске.
+GROUP_OF = {"not_understood_1": "not_heard", "status_1": "all_ok"}
 # Фразы для личных команд (commands/my, не в git): id → имя файла там.
 # Берётся первый вариант с оценкой «эталон».
 COMMAND_SOUNDS = {"game_ask_1": "game_ask_1.wav", "game_loading_1": "game_loading_1.wav", "game_enjoy_1": "game_enjoy_1.wav"}

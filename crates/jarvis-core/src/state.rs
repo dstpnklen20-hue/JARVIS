@@ -128,10 +128,12 @@ pub enum Reply {
     Thinking,
     /// «Нет связи с сервером, сэр» — нейросеть недоступна.
     Offline,
+    /// «Все системы в норме, сэр» — самопроверка при запуске прошла.
+    AllOk,
 }
 
 impl Reply {
-    pub const ALL: [Reply; 10] = [
+    pub const ALL: [Reply; 11] = [
         Reply::Wake,
         Reply::Done,
         Reply::NotUnderstood,
@@ -142,6 +144,7 @@ impl Reply {
         Reply::OutOfRange,
         Reply::Thinking,
         Reply::Offline,
+        Reply::AllOk,
     ];
 
     /// Ключ в `pack.toml` звукового пакета и в `reply` манифеста команды.
@@ -157,6 +160,7 @@ impl Reply {
             Reply::OutOfRange => "out_of_range",
             Reply::Thinking => "thinking",
             Reply::Offline => "offline",
+            Reply::AllOk => "all_ok",
         }
     }
 

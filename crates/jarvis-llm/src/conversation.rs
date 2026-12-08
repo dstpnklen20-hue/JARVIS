@@ -70,7 +70,9 @@ impl Conversation {
 
     /// Сообщение пользователя с вопросом: впереди — результаты команд,
     /// которые модель просила в прошлый раз (без них API не примет вопрос).
-    pub fn user_message(&self, question: &str) -> Value {
+    /// `context` — служебные сведения о моменте вопроса (время, активное
+    /// окно); идут отдельным блоком перед словами пользователя.
+    pub fn user_message(&self, context: Option<&str>, question: &str) -> Value {
         let mut content: Vec<Value> = self
             .open_calls
             .iter()
@@ -84,6 +86,9 @@ impl Conversation {
                 })
             })
             .collect();
+        if let Some(context) = context {
+            content.push(json!({"type": "text", "text": context}));
+        }
         content.push(json!({"type": "text", "text": question}));
         json!({"role": "user", "content": content})
     }
@@ -153,14 +158,28 @@ mod tests {
     }
 
     #[test]
+    fn context_goes_before_the_question_as_its_own_block() {
+        let c = Conversation::new(Duration::from_secs(300));
+        let q = c.user_message(Some("[Сейчас вторник, 21:40.]"), "который час?");
+        assert_eq!(q["content"][0]["text"], "[Сейчас вторник, 21:40.]");
+        assert_eq!(q["content"][1]["text"], "который час?");
+        assert_eq!(
+            c.user_message(None, "вопрос")["content"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn history_is_append_only_and_committed_after_answer() {
         let t0 = Instant::now();
         let mut c = Conversation::new(Duration::from_secs(300));
-        let q1 = c.user_message("кто такой Тони Старк?");
+        let q1 = c.user_message(None, "кто такой Тони Старк?");
         assert_eq!(c.request_messages(&q1).len(), 1);
         assert!(c.is_new(), "вопрос без ответа — ещё не история");
         c.commit(q1, &turn("Изобретатель, сэр.", &[]), t0);
-        let q2 = c.user_message("а подробнее?");
+        let q2 = c.user_message(None, "а подробнее?");
         let req = c.request_messages(&q2);
         assert_eq!(req.len(), 3);
         assert_eq!(req[1]["role"], "assistant");
@@ -171,7 +190,7 @@ mod tests {
     fn tool_results_come_first_in_next_question() {
         let t0 = Instant::now();
         let mut c = Conversation::new(Duration::from_secs(300));
-        let q = c.user_message("сделай тише и открой ютуб");
+        let q = c.user_message(None, "сделай тише и открой ютуб");
         c.commit(q, &turn("Сделаю, сэр.", &["a", "b"]), t0);
         c.record_outcome(ToolOutcome {
             tool_use_id: "a".into(),
@@ -183,7 +202,7 @@ mod tests {
             text: "x".into(),
             is_error: false,
         });
-        let next = c.user_message("спасибо");
+        let next = c.user_message(None, "спасибо");
         let content = next["content"].as_array().unwrap();
         assert_eq!(content.len(), 3);
         assert_eq!(content[0]["tool_use_id"], "a");
@@ -199,12 +218,12 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Conversation::new(Duration::from_secs(300));
         assert!(!c.expired(t0));
-        let q = c.user_message("вопрос");
+        let q = c.user_message(None, "вопрос");
         c.commit(q, &turn("ответ", &[]), t0);
         assert!(!c.expired(t0 + Duration::from_secs(299)));
         assert!(c.expired(t0 + Duration::from_secs(301)));
         for _ in 0..MAX_TURNS {
-            let q = c.user_message("ещё");
+            let q = c.user_message(None, "ещё");
             c.commit(q, &turn("да", &[]), t0);
         }
         assert!(c.expired(t0));
@@ -216,7 +235,7 @@ mod tests {
     fn empty_refusal_is_not_history() {
         let t0 = Instant::now();
         let mut c = Conversation::new(Duration::from_secs(300));
-        let q = c.user_message("вопрос");
+        let q = c.user_message(None, "вопрос");
         let refused = AssistantTurn {
             stop_reason: "refusal".into(),
             ..AssistantTurn::default()

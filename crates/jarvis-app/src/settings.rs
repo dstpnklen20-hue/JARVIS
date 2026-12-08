@@ -10,8 +10,8 @@ use std::path::Path;
 
 use jarvis_core::Config;
 use jarvis_core::config::{
-    DEFAULT_FILE, FOLLOW_UP_SECS_RANGE, SYSTEM_DEFAULT_DEVICE, SpeakerThreshold, USER_FILE,
-    VOLUME_RANGE, resolve,
+    DEFAULT_FILE, FOLLOW_UP_SECS_RANGE, STARTUP_REPORTS, SYSTEM_DEFAULT_DEVICE, SpeakerThreshold,
+    USER_FILE, VOLUME_RANGE, resolve,
 };
 use jarvis_core::root::project_path;
 use serde::Deserialize;
@@ -36,11 +36,22 @@ pub struct SettingsForm {
     /// Команды распознаются и пишутся в журнал, но не выполняются.
     pub dry_run: bool,
     pub greet: bool,
+    /// Самопроверка при запуске: `always`, `problems`, `off`.
+    pub startup_report: String,
+    /// Сообщать нейросети активное окно.
+    pub share_window: bool,
     /// Откликаться только на ваш голос.
     pub voice_check: bool,
     /// Порог сходства голоса: «auto» или число 0.10–0.90.
     pub threshold: String,
 }
+
+/// Самопроверка при запуске: варианты для окна.
+const STARTUP_REPORT_LABELS: [(&str, &str); 3] = [
+    ("always", "Вслух — и «в норме», и неполадки"),
+    ("problems", "Вслух только неполадки"),
+    ("off", "Молча (уведомление)"),
+];
 
 /// Строгость проверки голоса: варианты для окна.
 const THRESHOLDS: [(&str, &str); 6] = [
@@ -151,6 +162,12 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
         "emergency_stop": config.hotkeys.emergency_stop,
         "dry_run": config.general.dry_run,
         "greet": config.general.greet_on_start,
+        "startup_reports": STARTUP_REPORT_LABELS
+            .iter()
+            .map(|(value, label)| json!({ "value": value, "label": label }))
+            .collect::<Vec<_>>(),
+        "startup_report": config.general.startup_report,
+        "share_window": config.llm.share_window,
         "voice_check": config.speaker.verify,
         "thresholds": THRESHOLDS
             .iter()
@@ -303,6 +320,22 @@ fn apply(
         set(&mut doc, "general", "greet_on_start", form.greet.into())?;
         changed.push("приветствие");
     }
+    if form.startup_report != config.general.startup_report {
+        if !STARTUP_REPORTS.contains(&form.startup_report.as_str()) {
+            return Err(unknown("самопроверка", &form.startup_report));
+        }
+        set(
+            &mut doc,
+            "general",
+            "startup_report",
+            form.startup_report.as_str().into(),
+        )?;
+        changed.push("самопроверка");
+    }
+    if form.share_window != config.llm.share_window {
+        set(&mut doc, "llm", "share_window", form.share_window.into())?;
+        changed.push("активное окно для нейросети");
+    }
     if form.voice_check != config.speaker.verify {
         set(&mut doc, "speaker", "verify", form.voice_check.into())?;
         changed.push("проверка голоса");
@@ -411,9 +444,29 @@ mod tests {
             emergency_stop: config.hotkeys.emergency_stop.clone(),
             dry_run: config.general.dry_run,
             greet: config.general.greet_on_start,
+            startup_report: config.general.startup_report.clone(),
+            share_window: config.llm.share_window,
             voice_check: config.speaker.verify,
             threshold: threshold_text(&config.speaker.threshold),
         }
+    }
+
+    #[test]
+    fn startup_report_and_share_window_are_written_and_checked() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.startup_report = "problems".into();
+        f.share_window = true;
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["самопроверка", "активное окно для нейросети"]);
+        let new = config(&text);
+        assert_eq!(new.general.startup_report, "problems");
+        assert!(new.llm.share_window);
+        f.startup_report = "громко".into();
+        assert!(matches!(
+            apply(USER, &cfg, &f),
+            Err(SettingsError::Unknown { .. })
+        ));
     }
 
     #[test]

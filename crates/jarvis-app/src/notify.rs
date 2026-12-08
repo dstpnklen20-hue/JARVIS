@@ -1,4 +1,4 @@
-//! Уведомления Windows от Джарвиса (задача Клоду): показываются в своём
+//! Уведомления Windows от Джарвиса (задача Клоду, таймеры, самопроверка): показываются в своём
 //! потоке — ядро не ждёт COM. Значок — реактор, записанный в .ico.
 
 use std::path::{Path, PathBuf};
@@ -11,6 +11,8 @@ pub const APP_NAME: &str = "Джарвис";
 pub const CLAUDE_TAG: &str = "jarvis-claude";
 /// Сработавшие таймеры.
 pub const TIMER_TAG: &str = "jarvis-timer";
+/// Неполадки, найденные самопроверкой при запуске.
+pub const STARTUP_TAG: &str = "jarvis-startup";
 
 /// Показать уведомление (в своём потоке; ошибка — в лог).
 pub fn notify(icon: Option<PathBuf>, title: String, body: String, tag: &'static str, silent: bool) {

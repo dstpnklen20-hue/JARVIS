@@ -176,7 +176,12 @@ pub struct General {
     /// Поздороваться при запуске по времени суток (если в звуковом пакете
     /// есть приветствия).
     pub greet_on_start: bool,
+    /// Самопроверка при запуске голосом: `always` — и «Все системы в норме»,
+    /// `problems` — только неполадки, `off` — молча (неполадки — в уведомлении).
+    pub startup_report: String,
 }
+
+pub const STARTUP_REPORTS: [&str; 3] = ["always", "problems", "off"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +231,9 @@ pub struct Llm {
     /// Как передавать ключ: `api_key` (заголовок x-api-key) или `bearer`
     /// (Authorization: Bearer — как ANTHROPIC_AUTH_TOKEN у Claude Code).
     pub auth: String,
+    /// Сообщать нейросети заголовок активного окна и программу (уходит на
+    /// сервер вместе с вопросом).
+    pub share_window: bool,
 }
 
 pub const LLM_EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -533,6 +541,15 @@ impl Config {
             format!(
                 "«{}» — адрес вида https://сервер или пусто (напрямую в Anthropic)",
                 self.llm.server
+            ),
+        );
+        check(
+            STARTUP_REPORTS.contains(&self.general.startup_report.as_str()),
+            "general.startup_report",
+            format!(
+                "«{}» — одно из: {}",
+                self.general.startup_report,
+                STARTUP_REPORTS.join(", ")
             ),
         );
         check(

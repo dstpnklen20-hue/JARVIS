@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE,
     SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
@@ -398,6 +398,41 @@ unsafe extern "system" fn collect_app_window(hwnd: RawHwnd, lparam: LPARAM) -> B
     1
 }
 
+/// Активное окно: заголовок и имя файла программы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundWindow {
+    pub title: String,
+    /// `firefox.exe`; пусто, если процесс не определился.
+    pub exe: String,
+}
+
+/// Окно, с которым сейчас работает пользователь. `None` — активного окна
+/// нет (рабочий стол заблокирован, переключение окон).
+pub fn foreground_window() -> Option<ForegroundWindow> {
+    // SAFETY: только читает дескриптор активного окна.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    // SAFETY: буфер на `buf.len()` символов, его длина передана функции.
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let len = usize::try_from(len).unwrap_or(0).min(buf.len());
+    let pid = window_pid(hwnd);
+    let mut exe = String::new();
+    let _ = each_process(|id, name| {
+        if id == pid {
+            exe = name.to_owned();
+            return false;
+        }
+        true
+    });
+    Some(ForegroundWindow {
+        title: String::from_utf16_lossy(&buf[..len]),
+        exe,
+    })
+}
+
 /// Запущен ли процесс с таким именем файла (`steam.exe`), без учёта регистра.
 pub fn process_running(name: &str) -> Result<bool, String> {
     Ok(!process_ids(name)?.is_empty())
@@ -407,6 +442,17 @@ pub fn process_running(name: &str) -> Result<bool, String> {
 fn process_ids(name: &str) -> Result<Vec<u32>, String> {
     let wanted = name.trim().to_lowercase();
     let mut ids = Vec::new();
+    each_process(|id, exe| {
+        if exe.to_lowercase() == wanted {
+            ids.push(id);
+        }
+        true
+    })?;
+    Ok(ids)
+}
+
+/// Перебор процессов: номер и имя файла; `f` вернул `false` — стоп.
+fn each_process(mut f: impl FnMut(u32, &str) -> bool) -> Result<(), String> {
     // SAFETY: снимок списка процессов; дескриптор закрывает OwnedHandle.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -425,13 +471,16 @@ fn process_ids(name: &str) -> Result<Vec<u32>, String> {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
-        if String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == wanted {
-            ids.push(entry.th32ProcessID);
+        if !f(
+            entry.th32ProcessID,
+            &String::from_utf16_lossy(&entry.szExeFile[..len]),
+        ) {
+            break;
         }
         // SAFETY: то же, что для Process32FirstW.
         more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
-    Ok(ids)
+    Ok(())
 }
 
 #[cfg(test)]

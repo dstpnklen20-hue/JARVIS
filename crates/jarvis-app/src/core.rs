@@ -27,6 +27,7 @@ use jarvis_app::resolver::{
     CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases,
     is_builtin, is_dialog_pair, spoken_phrase,
 };
+use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::speech::{self, Speech, SpeechEvent};
 use jarvis_app::system::PlatformSystem;
 use jarvis_app::task_panel::{Stage, TaskPanel};
@@ -445,6 +446,10 @@ pub struct Core {
     spoke_pending: Duration,
     /// Приветствие при запуске уже прозвучало (слух может перезапуститься).
     greeted: bool,
+    /// Самопроверка при запуске: сведения до отчёта (потом `None`).
+    startup: Option<StartupCheck>,
+    /// Отчёт самопроверки ждёт, пока Джарвис освободится, — и время запуска.
+    startup_report: Option<(Report, Instant)>,
     /// Ждём ответ на вопрос команды (`ask`).
     choice: Option<Choice>,
     warn_elevated: bool,
@@ -505,6 +510,20 @@ impl Core {
             Arc::clone(&gate),
         )
         .context("не удалось запустить поток слуха")?;
+        // Самопроверка: что известно уже сейчас; слух, микрофон и голос
+        // сообщат о себе событиями.
+        let voice_missing = p.config.voice.tts_voice().is_some() && p.voice.is_none();
+        let mut startup = StartupCheck::new(Instant::now(), p.voice.is_some());
+        startup.add_commands(&p.registry.errors);
+        if voice_missing {
+            startup.voice(Some(format!(
+                "голоса «{}» нет в папке моделей",
+                p.config.voice.tts.trim()
+            )));
+        }
+        if p.config.llm.enabled && !matches!(jarvis_llm::secrets::api_key(), Ok(Some(_))) {
+            startup.add(Issue::NoLlmKey);
+        }
         let speech = p.voice.and_then(|voice| {
             let speech_events = events.clone();
             Speech::spawn(
@@ -570,6 +589,8 @@ impl Core {
             clarifying: false,
             spoke_pending: Duration::ZERO,
             greeted: false,
+            startup: Some(startup),
+            startup_report: None,
             choice: None,
             warn_elevated: p.elevated,
             brain,
@@ -660,6 +681,7 @@ impl Core {
         self.tick_dictation(now);
         self.tick_claude(now);
         self.tick_timers(now);
+        self.tick_startup(now);
         if self.text_window_close_at.is_some_and(|at| now >= at) {
             self.text_window_close_at = None;
             if let Some(window) = self.text_window.take() {
@@ -703,6 +725,9 @@ impl Core {
                     "модели загружены и прогреты"
                 );
                 self.ready = true;
+                if let Some(check) = self.startup.as_mut() {
+                    check.models_ready();
+                }
                 self.refresh_ui();
                 if !std::mem::replace(&mut self.greeted, true) && self.config.general.greet_on_start
                 {
@@ -714,6 +739,9 @@ impl Core {
                 sample_rate,
             } => {
                 tracing::info!(%device, sample_rate, "слушаю");
+                if let Some(check) = self.startup.as_mut() {
+                    check.mic(None);
+                }
                 self.problem = None;
                 self.send_ui(UiMsg::Mic(device));
                 self.refresh_ui();
@@ -743,11 +771,17 @@ impl Core {
             }
             PipelineEvent::CaptureLost(why) => {
                 tracing::warn!(%why, "микрофон недоступен, пробую снова");
+                if let Some(check) = self.startup.as_mut() {
+                    check.mic(Some(why.clone()));
+                }
                 self.problem = Some(why);
                 self.refresh_ui();
             }
             PipelineEvent::Fatal(why) => {
                 tracing::error!(%why, "слух не работает");
+                if let Some(check) = self.startup.as_mut() {
+                    check.mic(Some(why.clone()));
+                }
                 self.problem = Some(why);
                 self.refresh_ui();
             }
@@ -2192,14 +2226,7 @@ impl Core {
             }
             self.show_timers();
         }
-        let free = matches!(
-            self.state,
-            State::Idle | State::Paused | State::FollowUp { .. } | State::Conversation { .. }
-        ) && self.speaking.is_none()
-            && !self.gate.is_muted()
-            && self.answer.is_none()
-            && self.dictation.is_none();
-        if !free {
+        if !self.free_to_speak() {
             return;
         }
         if let Some(text) = self.alarm_speech.take() {
@@ -2213,6 +2240,66 @@ impl Core {
             }
             // Фраза — после сигнала (пока он звучит, микрофон заглушён).
             self.alarm_speech = Some(text);
+        }
+    }
+
+    /// Джарвис не слушает команду, не говорит и не ждёт ответа — можно
+    /// сказать своё (таймер, самопроверка); в паузе и в диалоге — тоже.
+    fn free_to_speak(&self) -> bool {
+        matches!(
+            self.state,
+            State::Idle | State::Paused | State::FollowUp { .. } | State::Conversation { .. }
+        ) && self.speaking.is_none()
+            && !self.gate.is_muted()
+            && self.answer.is_none()
+            && self.dictation.is_none()
+    }
+
+    /// Самопроверка при запуске: отчёт готов — в лог и (неполадки)
+    /// уведомлением; голосом — после приветствия, когда Джарвис свободен.
+    fn tick_startup(&mut self, now: Instant) {
+        if let Some(report) = self.startup.as_ref().and_then(|c| c.finish(now)) {
+            let started = self.startup.take().map_or(now, |c| c.started());
+            if report.is_ok() {
+                tracing::info!("самопроверка: все системы в норме");
+            } else {
+                tracing::warn!(issues = ?report.issues, "самопроверка: есть неполадки");
+            }
+            if let Some((title, body)) = report.toast() {
+                notify::notify(
+                    self.toast_icon.clone(),
+                    title,
+                    body,
+                    notify::STARTUP_TAG,
+                    true,
+                );
+            }
+            let aloud = match ReportMode::from_config(&self.config.general.startup_report) {
+                ReportMode::Off => false,
+                ReportMode::Problems => !report.is_ok(),
+                ReportMode::Always => true,
+            };
+            if aloud {
+                self.startup_report = Some((report, started));
+            }
+        }
+        if self.startup_report.is_none() || !self.free_to_speak() {
+            return;
+        }
+        let Some((report, started)) = self.startup_report.take() else {
+            return;
+        };
+        if !report.is_ok() {
+            let text = report.speech();
+            tracing::info!(%text, "самопроверка — вслух");
+            self.say_or(Some(Reply::Failed), &text);
+        } else if now.saturating_duration_since(started) <= jarvis_app::selfcheck::ALL_OK_LATEST {
+            tracing::info!("самопроверка — вслух: все системы в норме");
+            if self.pack.variants(Reply::AllOk).is_empty() {
+                self.say_or(None, "Все системы в норме, сэр.");
+            } else {
+                self.play(Reply::AllOk);
+            }
         }
     }
 
@@ -2287,8 +2374,19 @@ impl Core {
         };
         self.llm_generation += 1;
         let generation = self.llm_generation;
-        tracing::info!(%question, "вопрос нейросети");
-        brain.ask(generation, question.clone());
+        // Окно — до того, как появится окно ответа (оно фокус не берёт, но
+        // так надёжнее): пользователь спрашивает о том, с чем работал.
+        let window = if self.config.llm.share_window {
+            jarvis_platform::foreground_window()
+        } else {
+            None
+        };
+        let context = jarvis_app::brain::question_context(
+            jarvis_app::brain::local_now(),
+            window.as_ref().map(|w| (w.title.as_str(), w.exe.as_str())),
+        );
+        tracing::info!(%question, window = window.is_some(), "вопрос нейросети");
+        brain.ask(generation, question.clone(), Some(context));
         if let Some(speech) = &self.speech {
             speech.prepare();
         }
@@ -2809,12 +2907,18 @@ impl Core {
             SpeechEvent::Ready { voice, load_time } => {
                 tracing::info!(%voice, ms = load_time.as_millis() as u64, "голос синтеза загружен");
                 self.speech_ready = true;
+                if let Some(check) = self.startup.as_mut() {
+                    check.voice(None);
+                }
                 if std::mem::take(&mut self.warn_elevated) {
                     self.speak(speech::elevated_warning_text(), Purpose::Notice);
                 }
             }
             SpeechEvent::Unavailable(why) => {
                 tracing::error!(%why, "голос синтеза не загрузился — отвечаю звуковым пакетом");
+                if let Some(check) = self.startup.as_mut() {
+                    check.voice(Some(why.clone()));
+                }
                 self.speech = None;
                 self.speech_ready = false;
             }

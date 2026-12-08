@@ -70,7 +70,8 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
     print!("Ответ: ");
     let _ = std::io::stdout().flush();
     let asked = Instant::now();
-    brain.ask(1, question.to_owned());
+    let context = jarvis_app::brain::question_context(jarvis_app::brain::local_now(), None);
+    brain.ask(1, question.to_owned(), Some(context));
 
     let mut queue: SpeechQueue<jarvis_audio::wav::Clip> = SpeechQueue::default();
     let mut printed = 0;

@@ -6,6 +6,7 @@ pub mod brain;
 pub mod claude_task;
 pub mod notify;
 pub mod resolver;
+pub mod selfcheck;
 pub mod simulate;
 pub mod speech;
 pub mod system;
