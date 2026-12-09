@@ -6,8 +6,12 @@
 use std::fmt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _};
+use jarvis_app::brain::local_now;
+use jarvis_app::spend::{AnswerCost, Ledger, money};
 use jarvis_audio::capture::Capture;
 use jarvis_audio::models::SpeechModels;
 use jarvis_audio::pack::VoicePack;
@@ -19,7 +23,10 @@ use jarvis_core::permissions::{PERMISSIONS_FILE, PermissionStore};
 use jarvis_core::root::{self, project_path};
 use jarvis_core::state::Reply;
 use jarvis_core::{Config, error_chain};
+use jarvis_llm::claude::{ClaudeClient, messages_url};
+use jarvis_llm::{AssistantTurn, LanguageModel, LlmError, Request};
 use jarvis_platform::{MIN_SUPPORTED_BUILD, OsInfo};
+use serde_json::json;
 
 const DOWNLOAD_HINT: &str = r"запустите scripts\download-models.ps1";
 
@@ -141,7 +148,7 @@ fn collect(explicit_root: Option<&Path>) -> (String, Vec<Item>) {
         items.push(check_voiceprint(&root, config));
         items.push(check_commands(&root, config));
         items.push(check_permissions(&root));
-        items.push(check_llm(config));
+        items.extend(check_llm(&root, config));
         items.push(match crate::daemon::check_hotkey(config) {
             Ok(Some(spec)) => Item::new(
                 Status::Ok,
@@ -326,7 +333,7 @@ fn check_commands(root: &Path, config: &Config) -> Item {
     Item::new(status, TITLE, summary).with_notes(notes)
 }
 
-fn check_llm(config: &Config) -> Item {
+fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
     const TITLE: &str = "Нейросеть";
     let key = jarvis_llm::secrets::api_key();
     let key_text = match &key {
@@ -335,28 +342,195 @@ fn check_llm(config: &Config) -> Item {
         Err(e) => format!("хранилище ключей: {}", error_chain(e)),
     };
     let llm = &config.llm;
-    match (llm.enabled, &key) {
-        (false, _) => Item::new(
-            Status::Skip,
-            TITLE,
-            format!("выключена ([llm] enabled = false); {key_text}"),
-        ),
-        (true, Ok(Some(_))) => Item::new(
-            Status::Ok,
-            TITLE,
-            format!(
-                "{}, усилие {}, {}; {key_text}",
-                llm.model,
-                llm.effort,
-                if llm.server.is_empty() {
-                    "напрямую в Anthropic".to_owned()
-                } else {
-                    format!("через {}", llm.server)
-                }
-            ),
-        ),
-        (true, _) => Item::new(Status::Warn, TITLE, format!("включена, но {key_text}")),
+    let key = match (llm.enabled, key) {
+        (false, _) => {
+            return vec![Item::new(
+                Status::Skip,
+                TITLE,
+                format!("выключена ([llm] enabled = false); {key_text}"),
+            )];
+        }
+        (true, Ok(Some(key))) => key,
+        (true, _) => {
+            return vec![Item::new(
+                Status::Warn,
+                TITLE,
+                format!("включена, но {key_text}"),
+            )];
+        }
+    };
+    let server = if llm.server.trim().is_empty() {
+        "напрямую в Anthropic".to_owned()
+    } else {
+        format!("через {}", llm.server.trim())
+    };
+
+    eprintln!("Проверяю связь с нейросетью (короткий платный вопрос, доли цента)…");
+    let mut ledger = Ledger::open(&crate::hearing::data_dir(root, config), local_now());
+    let main = ClaudeClient::with_url(
+        key,
+        jarvis_app::brain::claude_settings(llm),
+        messages_url(&llm.server),
+    )
+    .map(|c| Box::new(c) as Box<dyn LanguageModel>);
+    let (main, reached) = probe_item(
+        TITLE,
+        &format!("{}, усилие {}, {server}", llm.model.trim(), llm.effort),
+        main,
+        &mut ledger,
+        llm.rub_per_usd,
+    );
+    let mut items = vec![main];
+    if config.memory.enabled && config.memory.sleep {
+        const SLEEP_TITLE: &str = "Нейросеть «сна»";
+        let what = format!("{}, {server}", config.memory.model.trim());
+        items.push(if reached {
+            probe_item(
+                SLEEP_TITLE,
+                &what,
+                jarvis_app::sleep::sleep_model(config),
+                &mut ledger,
+                llm.rub_per_usd,
+            )
+            .0
+        } else {
+            Item::new(
+                Status::Skip,
+                SLEEP_TITLE,
+                format!("{what}: не проверена — сначала связь и ключ (выше)"),
+            )
+        });
     }
+    items
+}
+
+/// Вопрос проверки связи: ответ — одно слово, расход — доли цента.
+const PROBE_SYSTEM: &str = "Это проверка связи. Отвечай одним словом.";
+const PROBE_QUESTION: &str = "Ответь одним словом: «готов».";
+
+/// Короткий вопрос модели: время до ответа и сам ход.
+fn probe(model: &dyn LanguageModel) -> Result<(AssistantTurn, Duration), LlmError> {
+    let start = Instant::now();
+    let messages = [json!({"role": "user", "content": PROBE_QUESTION})];
+    let turn = model.respond(
+        &Request {
+            system: PROBE_SYSTEM,
+            tools: &[],
+            messages: &messages,
+        },
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )?;
+    Ok((turn, start.elapsed()))
+}
+
+fn probe_item(
+    title: &str,
+    what: &str,
+    model: Result<Box<dyn LanguageModel>, LlmError>,
+    ledger: &mut Ledger,
+    rub_per_usd: f64,
+) -> (Item, bool) {
+    match model.and_then(|m| probe(m.as_ref())) {
+        Ok((turn, took)) => {
+            let cost = ledger.record(local_now(), &turn.model, &turn.usage);
+            (probe_ok(title, what, &turn, took, &cost, rub_per_usd), true)
+        }
+        Err(e) => {
+            let mut notes = Vec::new();
+            if let Some(hint) = llm_hint(&e) {
+                notes.push(hint);
+            }
+            let item = Item::new(Status::Fail, title, format!("{what}: {}", error_chain(&e)))
+                .with_notes(notes);
+            (item, server_reached(&e))
+        }
+    }
+}
+
+/// Сервер ответил и принял ключ (ошибка — в самом запросе): другую модель
+/// проверять есть смысл.
+fn server_reached(e: &LlmError) -> bool {
+    matches!(
+        e,
+        LlmError::Api { .. } | LlmError::Busy | LlmError::Protocol { .. }
+    )
+}
+
+fn probe_ok(
+    title: &str,
+    what: &str,
+    turn: &AssistantTurn,
+    took: Duration,
+    cost: &AnswerCost,
+    rub_per_usd: f64,
+) -> Item {
+    let reply: String = turn.text.trim().chars().take(40).collect();
+    let reply = if reply.is_empty() {
+        format!("без текста, stop_reason {}", turn.stop_reason)
+    } else {
+        format!("«{reply}»")
+    };
+    let mut notes = vec![format!(
+        "ответила {} за {:.1} с: {reply}; ключ принят",
+        if turn.model.is_empty() {
+            "модель"
+        } else {
+            turn.model.as_str()
+        },
+        took.as_secs_f64()
+    )];
+    let status = match cost.usd {
+        Some(usd) => {
+            notes.push(format!(
+                "токены: вход {}, выход {} · {}",
+                turn.usage.total_input(),
+                turn.usage.output,
+                money(usd, rub_per_usd)
+            ));
+            Status::Ok
+        }
+        None => {
+            notes.push(format!(
+                "цена модели «{}» неизвестна — расход в окне не посчитается",
+                turn.model
+            ));
+            Status::Warn
+        }
+    };
+    Item::new(status, title, what.to_owned()).with_notes(notes)
+}
+
+/// Что поправить, если проверка связи не прошла.
+fn llm_hint(e: &LlmError) -> Option<String> {
+    let text = match e {
+        LlmError::NoKey => "сохраните ключ: jarvis --set-api-key",
+        LlmError::BadKey { .. } => {
+            "ключ не принят: сохраните верный (jarvis --set-api-key); OpenRouter и \
+             большинство посредников ждут [llm] auth = \"bearer\""
+        }
+        LlmError::Offline(_) | LlmError::Timeout => {
+            "проверьте интернет и адрес [llm] server (OpenRouter — https://openrouter.ai/api, \
+             без /v1 на конце)"
+        }
+        LlmError::Busy => "сервер занят, лимит запросов исчерпан или кончился баланс",
+        LlmError::Api { status: 404, .. } => {
+            "адрес или модель не найдены: [llm] server — без /v1 на конце; имя модели — \
+             как у сервера (OpenRouter: anthropic/claude-sonnet-5.5)"
+        }
+        LlmError::Api { message, .. } => {
+            let m = message.to_lowercase();
+            if m.contains("fallback") {
+                "сервер не принимает запасные модели: [llm] fallback = false"
+            } else if m.contains("model") {
+                "имя модели не подходит этому серверу (OpenRouter: anthropic/claude-…)"
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(text.to_owned())
 }
 
 fn check_permissions(root: &Path) -> Item {
@@ -611,6 +785,108 @@ mod tests {
         assert_eq!(find_device(&names, "me6s"), Some("Микрофон (ME6S)"));
         assert_eq!(find_device(&names, "микрофон"), Some("Микрофон (ME6S)"));
         assert_eq!(find_device(&names, "Blue Yeti"), None);
+    }
+
+    /// Модель-заглушка для проверки связи.
+    struct Fake(Result<AssistantTurn, fn() -> LlmError>);
+
+    impl LanguageModel for Fake {
+        fn respond(
+            &self,
+            request: &Request<'_>,
+            _cancel: &AtomicBool,
+            _on_text: &mut dyn FnMut(&str),
+        ) -> Result<AssistantTurn, LlmError> {
+            assert!(request.tools.is_empty());
+            assert_eq!(request.messages.len(), 1);
+            self.0.clone().map_err(|e| e())
+        }
+    }
+
+    fn answered(model: &str) -> AssistantTurn {
+        AssistantTurn {
+            text: "Готов.".into(),
+            stop_reason: "end_turn".into(),
+            model: model.into(),
+            usage: jarvis_llm::Usage {
+                input: 30,
+                output: 12,
+                cache_write: 0,
+                cache_read: 0,
+            },
+            ..AssistantTurn::default()
+        }
+    }
+
+    fn probe_with(fake: Fake) -> Item {
+        let mut ledger = Ledger::in_memory(local_now());
+        probe_item("Нейросеть", "модель", Ok(Box::new(fake)), &mut ledger, 0.0).0
+    }
+
+    #[test]
+    fn probe_reports_answer_and_cost() {
+        let item = probe_with(Fake(Ok(answered("anthropic/claude-haiku-5.5"))));
+        assert_eq!(item.status, Status::Ok, "{item:?}");
+        assert!(item.notes[0].contains("«Готов.»"), "{item:?}");
+        assert!(item.notes[0].contains("ключ принят"), "{item:?}");
+        assert!(item.notes[1].contains("вход 30, выход 12"), "{item:?}");
+    }
+
+    #[test]
+    fn probe_warns_about_unknown_price() {
+        let item = probe_with(Fake(Ok(answered("~anthropic/claude-haiku-latest"))));
+        assert_eq!(item.status, Status::Warn, "{item:?}");
+        assert!(item.notes[1].contains("цена модели"), "{item:?}");
+    }
+
+    #[test]
+    fn probe_failure_explains_what_to_fix() {
+        let item = probe_with(Fake(Err(|| LlmError::BadKey {
+            status: 401,
+            message: "invalid x-api-key".into(),
+        })));
+        assert_eq!(item.status, Status::Fail, "{item:?}");
+        assert!(item.notes[0].contains("auth = \"bearer\""), "{item:?}");
+
+        let item = probe_with(Fake(Err(|| LlmError::Api {
+            status: 404,
+            kind: "not_found_error".into(),
+            message: "Not Found".into(),
+        })));
+        assert!(item.notes[0].contains("без /v1"), "{item:?}");
+
+        let item = probe_with(Fake(Err(|| LlmError::Api {
+            status: 400,
+            kind: "invalid_request_error".into(),
+            message: "fallbacks: Extra inputs are not permitted".into(),
+        })));
+        assert!(item.notes[0].contains("fallback = false"), "{item:?}");
+
+        let item = probe_with(Fake(Err(|| LlmError::Api {
+            status: 500,
+            kind: "api_error".into(),
+            message: "boom".into(),
+        })));
+        assert!(item.notes.is_empty(), "{item:?}");
+    }
+
+    #[test]
+    fn only_request_errors_mean_the_server_was_reached() {
+        let mut ledger = Ledger::in_memory(local_now());
+        let mut reached = |e: fn() -> LlmError| {
+            probe_item("Н", "м", Ok(Box::new(Fake(Err(e)))), &mut ledger, 0.0).1
+        };
+        assert!(!reached(|| LlmError::Timeout));
+        assert!(!reached(|| LlmError::BadKey {
+            status: 401,
+            message: String::new()
+        }));
+        assert!(reached(|| LlmError::Api {
+            status: 404,
+            kind: String::new(),
+            message: String::new()
+        }));
+        assert!(reached(|| LlmError::Busy));
     }
 
     #[test]

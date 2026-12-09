@@ -23,20 +23,13 @@ use jarvis_audio::tts::{PiperTts, SynthParams, TextToSpeech};
 use jarvis_core::Config;
 use jarvis_core::commands::Registry;
 use jarvis_core::config::resolve;
-use jarvis_llm::claude::{ClaudeClient, ClaudeSettings, messages_url};
+use jarvis_llm::claude::{ClaudeClient, messages_url};
 use jarvis_llm::tools::MemoryOp;
 use jarvis_llm::{LanguageModel, LlmError};
 
 pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
     let llm = &config.llm;
-    let settings = ClaudeSettings {
-        model: llm.model.clone(),
-        effort: llm.effort.clone(),
-        max_tokens: llm.max_tokens,
-        thinking: llm.thinking.clone(),
-        fallback: llm.fallback,
-        bearer: llm.auth == "bearer",
-    };
+    let settings = jarvis_app::brain::claude_settings(llm);
     let url = std::env::var("JARVIS_LLM_URL").unwrap_or_else(|_| messages_url(&llm.server));
     let factory: ModelFactory = Box::new(move || {
         let key = match std::env::var("JARVIS_LLM_URL") {

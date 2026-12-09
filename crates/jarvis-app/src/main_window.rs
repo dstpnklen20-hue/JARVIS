@@ -493,9 +493,10 @@ pub fn ai_status(config: &Config, spend: Option<&str>) -> Value {
     }
 }
 
-/// `claude-sonnet-5-5` → «Claude Sonnet 5.5».
+/// `claude-sonnet-5-5` (и `anthropic/claude-sonnet-5.5`) → «Claude Sonnet 5.5».
 fn model_title(id: &str) -> String {
-    let rest = id.strip_prefix("claude-").unwrap_or(id);
+    let id = jarvis_llm::usage::canonical_model(id);
+    let rest = id.strip_prefix("claude-").unwrap_or(&id);
     let mut words = rest.split('-');
     let family = words.next().unwrap_or_default();
     let version: Vec<&str> = words.collect();
@@ -521,6 +522,10 @@ mod tests {
         assert_eq!(model_title("claude-sonnet-5-5"), "Claude Sonnet 5.5");
         assert_eq!(model_title("claude-sonnet-5"), "Claude Sonnet 5");
         assert_eq!(model_title("claude-opus-4-8"), "Claude Opus 4.8");
+        assert_eq!(
+            model_title("anthropic/claude-sonnet-5.5"),
+            "Claude Sonnet 5.5"
+        );
     }
 
     #[test]

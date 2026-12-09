@@ -509,11 +509,10 @@ impl Config {
             );
         }
         check(
-            self.llm.model.trim().starts_with("claude-")
-                && !self.llm.model.contains(char::is_whitespace),
+            is_claude_model(&self.llm.model),
             "llm.model",
             format!(
-                "«{}» — нужен id модели Claude, например claude-sonnet-5-5",
+                "«{}» — нужен id модели Claude, например claude-sonnet-5-5                  (у OpenRouter — anthropic/claude-sonnet-5.5)",
                 self.llm.model
             ),
         );
@@ -536,7 +535,8 @@ impl Config {
             ),
         );
         check(
-            self.llm.thinking != "between_tools" || self.llm.model.contains("sonnet-5-5"),
+            self.llm.thinking != "between_tools"
+                || self.llm.model.replace('.', "-").contains("sonnet-5-5"),
             "llm.thinking",
             "between_tools есть только у claude-sonnet-5-5".into(),
         );
@@ -662,6 +662,16 @@ impl Config {
             Err(problems)
         }
     }
+}
+
+/// Id модели Claude: `claude-sonnet-5-5` или имя у посредника —
+/// `anthropic/claude-sonnet-5.5`, `~anthropic/claude-haiku-latest`.
+fn is_claude_model(model: &str) -> bool {
+    let model = model.trim();
+    let name = model.rsplit('/').next().unwrap_or(model);
+    !model.is_empty()
+        && !model.contains(char::is_whitespace)
+        && name.to_ascii_lowercase().starts_with("claude-")
 }
 
 fn out_of_range<T: fmt::Display>(value: T, range: &std::ops::RangeInclusive<T>) -> String {
@@ -906,6 +916,41 @@ mod tests {
                 "voice.volume"
             ]
         );
+    }
+
+    #[test]
+    fn llm_model_accepts_intermediary_names() {
+        for model in [
+            "claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5.5",
+            "~anthropic/claude-haiku-latest",
+        ] {
+            let config = load(Some(&format!(
+                "[llm]
+model = \"{model}\"
+"
+            )));
+            assert!(config.is_ok(), "{model}: {config:?}");
+        }
+        for model in ["gpt-9", "openai/gpt-9", "claude sonnet", ""] {
+            let err = load(Some(&format!(
+                "[llm]
+model = \"{model}\"
+"
+            )))
+            .unwrap_err();
+            assert!(
+                crate::error_chain(&err).contains("llm.model"),
+                "{model}: {err}"
+            );
+        }
+        let config = load(Some(
+            "[llm]
+model = \"anthropic/claude-sonnet-5.5\"
+thinking = \"between_tools\"
+",
+        ));
+        assert!(config.is_ok(), "{config:?}");
     }
 
     #[test]

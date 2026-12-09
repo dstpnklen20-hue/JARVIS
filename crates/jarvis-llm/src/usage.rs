@@ -68,10 +68,34 @@ pub struct Price {
     pub cache_read: f64,
 }
 
+/// Имя модели в виде Anthropic: `claude-haiku-5-5`. Посредники пишут его
+/// по-своему — OpenRouter: `anthropic/claude-haiku-5.5`, `…:batch`,
+/// `~anthropic/…`; бывает дата в конце (`claude-haiku-5-5-20261001`).
+pub fn canonical_model(model: &str) -> String {
+    let mut name = model.trim().trim_start_matches('~').to_ascii_lowercase();
+    // Поставщик перед «/» и вариант после «:».
+    if let Some((_, rest)) = name.rsplit_once('/') {
+        name = rest.to_owned();
+    }
+    if let Some((base, _)) = name.split_once(':') {
+        name = base.to_owned();
+    }
+    let mut name = name.replace('.', "-");
+    // Дата выпуска: «-ГГГГММДД».
+    if let Some((base, tail)) = name.rsplit_once('-')
+        && tail.len() == 8
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        name = base.to_owned();
+    }
+    name
+}
+
 /// Цены моделей, которые может вызвать Джарвис (основная и запасные).
-/// Запись в кэш на 5 минут — 1,25 цены входа.
+/// Запись в кэш на 5 минут — 1,25 цены входа. Имя — любое, которое понимает
+/// [`canonical_model`].
 pub fn price(model: &str) -> Option<Price> {
-    let (input, output, cache_read) = match model {
+    let (input, output, cache_read) = match canonical_model(model).as_str() {
         "claude-sonnet-5-5" => (2.0, 10.0, 0.10),
         "claude-sonnet-5" => (2.0, 10.0, 0.20),
         "claude-opus-5-5" => (4.0, 20.0, 0.20),
@@ -126,6 +150,30 @@ mod tests {
         let cost = u.cost_usd("claude-sonnet-5-5").unwrap();
         assert!((cost - (2.0 + 10.0 + 2.5 + 0.1)).abs() < 1e-9, "{cost}");
         assert_eq!(u.cost_usd("gpt-9"), None);
+    }
+
+    #[test]
+    fn intermediary_model_names_are_priced() {
+        for name in [
+            "claude-haiku-5-5",
+            "anthropic/claude-haiku-5.5",
+            "anthropic/claude-haiku-5.5:batch",
+            "~anthropic/claude-haiku-5.5",
+            "Anthropic/Claude-Haiku-5.5",
+            "claude-haiku-5-5-20261001",
+            " claude-haiku-5-5 ",
+        ] {
+            assert_eq!(canonical_model(name), "claude-haiku-5-5", "{name}");
+            assert_eq!(price(name), price("claude-haiku-5-5"), "{name}");
+        }
+        assert_eq!(
+            canonical_model("anthropic/claude-opus-4.8"),
+            "claude-opus-4-8"
+        );
+        assert!(price("anthropic/claude-sonnet-5.5").is_some());
+        // Псевдоним «последняя» — неизвестно, какая модель: цены нет.
+        assert_eq!(price("~anthropic/claude-haiku-latest"), None);
+        assert_eq!(price("openai/gpt-9"), None);
     }
 
     #[test]

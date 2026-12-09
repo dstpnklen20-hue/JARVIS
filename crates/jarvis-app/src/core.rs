@@ -51,7 +51,7 @@ use jarvis_core::journal::{self, ActionJournal, AnswerSource, Entry, PermissionN
 use jarvis_core::permissions::{Answer, PermissionStore, Verdict};
 use jarvis_core::slots::SlotValues;
 use jarvis_core::state::{Effect, Event, Reply, State, Timings, transition};
-use jarvis_llm::claude::{ClaudeClient, ClaudeSettings, messages_url};
+use jarvis_llm::claude::{ClaudeClient, messages_url};
 use jarvis_llm::conversation::ToolOutcome;
 use jarvis_llm::tools::{CommandRequest, MemoryOp, MemoryRequest};
 use jarvis_llm::{LanguageModel, LlmError};
@@ -3579,14 +3579,7 @@ fn spawn_brain(
     events: Sender<CoreMsg>,
 ) -> Option<Brain> {
     let llm = &config.llm;
-    let settings = ClaudeSettings {
-        model: llm.model.clone(),
-        effort: llm.effort.clone(),
-        max_tokens: llm.max_tokens,
-        thinking: llm.thinking.clone(),
-        fallback: llm.fallback,
-        bearer: llm.auth == "bearer",
-    };
+    let settings = jarvis_app::brain::claude_settings(llm);
     let url = messages_url(&llm.server);
     let factory: ModelFactory = Box::new(move || {
         let key = jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?;

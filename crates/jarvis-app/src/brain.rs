@@ -480,6 +480,18 @@ pub fn slot_values(command: &Command, value: Option<&str>) -> Result<SlotValues,
 }
 
 /// Местное время (если пояс не определился — UTC).
+/// Настройки запроса основной модели из раздела `[llm]`.
+pub fn claude_settings(llm: &jarvis_core::config::Llm) -> jarvis_llm::claude::ClaudeSettings {
+    jarvis_llm::claude::ClaudeSettings {
+        model: llm.model.trim().to_owned(),
+        effort: llm.effort.clone(),
+        max_tokens: llm.max_tokens,
+        thinking: llm.thinking.clone(),
+        fallback: llm.fallback,
+        bearer: llm.auth == "bearer",
+    }
+}
+
 pub fn local_now() -> time::OffsetDateTime {
     time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc())
 }

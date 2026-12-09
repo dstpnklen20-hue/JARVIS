@@ -120,7 +120,8 @@ dialog_idle_mins = 10
 # (ключ хранится в Диспетчере учётных данных Windows, не в файлах).
 enabled = false
 # Модель Claude: claude-sonnet-5-5 (быстро и умно), claude-opus-5-5 (умнее,
-# медленнее и дороже), claude-haiku-5-5 (быстрее и дешевле всех).
+# медленнее и дороже), claude-haiku-5-5 (быстрее и дешевле всех). У посредника —
+# его имя: OpenRouter — "anthropic/claude-sonnet-5.5".
 model = "claude-sonnet-5-5"
 # Усилие: low (быстрый ответ — для голоса), medium, high.
 effort = "low"
@@ -140,7 +141,7 @@ show_window = true
 # Через сколько секунд после ответа окно закрывается само (3–300).
 window_secs = 20
 # Сервер-посредник вместо Anthropic (то, что у Claude Code задаётся в
-# ANTHROPIC_BASE_URL), например "https://api.example.com"; пусто — напрямую.
+# ANTHROPIC_BASE_URL), например "https://openrouter.ai/api" (без /v1); пусто — напрямую.
 # Посредник видит все вопросы и ответы.
 server = ""
 # Как передавать ключ: api_key (как ANTHROPIC_API_KEY) или bearer (как
@@ -179,6 +180,7 @@ max_facts = 300
 sleep = true
 # Модель «сна» — через тот же сервер и ключ, что [llm]. Haiku — дешевле всех
 # (~$0,003 за день журнала); если сервер её не знает — claude-sonnet-5.
+# OpenRouter — "anthropic/claude-haiku-5.5".
 model = "claude-haiku-5-5"
 sleep_idle_mins = 15
 # Сколько дней хранить уже разобранный журнал (1–90), потом он удаляется;
