@@ -249,9 +249,19 @@ pub struct Memory {
     pub encrypt: bool,
     /// Больше фактов — неважные и давние уходят в архив.
     pub max_facts: u32,
+    /// Разбирать журнал разговоров в простое («сон»).
+    pub sleep: bool,
+    /// Модель «сна» (дешёвая).
+    pub model: String,
+    /// Сколько минут тишины перед «сном».
+    pub sleep_idle_mins: u32,
+    /// Сколько дней хранить разобранный журнал разговоров.
+    pub keep_days: u32,
 }
 
 pub const MEMORY_MAX_FACTS_RANGE: std::ops::RangeInclusive<u32> = 10..=2000;
+pub const MEMORY_SLEEP_IDLE_RANGE: std::ops::RangeInclusive<u32> = 5..=240;
+pub const MEMORY_KEEP_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=90;
 
 pub const LLM_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const LLM_THINKING: [&str; 2] = ["adaptive", "between_tools"];
@@ -565,6 +575,21 @@ impl Config {
             MEMORY_MAX_FACTS_RANGE.contains(&self.memory.max_facts),
             "memory.max_facts",
             out_of_range(self.memory.max_facts, &MEMORY_MAX_FACTS_RANGE),
+        );
+        check(
+            MEMORY_SLEEP_IDLE_RANGE.contains(&self.memory.sleep_idle_mins),
+            "memory.sleep_idle_mins",
+            out_of_range(self.memory.sleep_idle_mins, &MEMORY_SLEEP_IDLE_RANGE),
+        );
+        check(
+            MEMORY_KEEP_DAYS_RANGE.contains(&self.memory.keep_days),
+            "memory.keep_days",
+            out_of_range(self.memory.keep_days, &MEMORY_KEEP_DAYS_RANGE),
+        );
+        check(
+            !self.memory.model.trim().is_empty(),
+            "memory.model",
+            "модель «сна» не указана".to_owned(),
         );
         check(
             RUB_PER_USD_RANGE.contains(&self.llm.rub_per_usd),

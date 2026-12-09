@@ -9,6 +9,7 @@ pub mod notify;
 pub mod resolver;
 pub mod selfcheck;
 pub mod simulate;
+pub mod sleep;
 pub mod speech;
 pub mod spend;
 pub mod system;

@@ -90,6 +90,11 @@ enum BrainRequest {
     Forget,
     /// Блок долгой памяти для подсказки (с начала следующего разговора).
     Memory(Option<String>),
+    /// Расход стороннего запроса («сон») — в общий учёт.
+    Spend {
+        model: String,
+        usage: jarvis_llm::Usage,
+    },
 }
 
 /// Настройки потока, кроме модели и команд.
@@ -156,6 +161,11 @@ impl Brain {
     /// Новый блок долгой памяти (`None` — фактов нет).
     pub fn set_memory(&self, block: Option<String>) {
         let _ = self.requests.send(BrainRequest::Memory(block));
+    }
+
+    /// Учесть расход запроса мимо разговора («сон»).
+    pub fn record_spend(&self, model: String, usage: jarvis_llm::Usage) {
+        let _ = self.requests.send(BrainRequest::Spend { model, usage });
     }
 }
 
@@ -266,6 +276,20 @@ fn worker(
             }
             BrainRequest::Forget => conversation.reset(),
             BrainRequest::Memory(block) => memory_block = block,
+            BrainRequest::Spend { model, usage } => {
+                if let Some(ledger) = ledger.as_mut()
+                    && !usage.is_empty()
+                {
+                    let now = local_now();
+                    let cost = ledger.record(now, &model, &usage);
+                    let today = ledger.today(now);
+                    tracing::info!(%model, usd = cost.usd, today_usd = today.usd, "расход «сна»");
+                    events(BrainEvent::Spent {
+                        answer: Some(cost),
+                        today,
+                    });
+                }
+            }
             BrainRequest::Ask {
                 generation,
                 question,
@@ -466,6 +490,11 @@ pub fn today() -> String {
 }
 
 fn russian_date(t: time::OffsetDateTime) -> String {
+    russian_date_of(t.date())
+}
+
+/// «8 декабря 2026 года».
+pub fn russian_date_of(t: time::Date) -> String {
     const MONTHS: [&str; 12] = [
         "января",
         "февраля",

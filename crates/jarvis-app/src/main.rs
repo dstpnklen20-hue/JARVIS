@@ -12,6 +12,7 @@ mod main_window;
 mod record;
 mod say;
 mod settings;
+mod sleep_cli;
 mod tray;
 
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ use jarvis_core::{Config, logging, root};
     name = "jarvis",
     version,
     about = "Джарвис — голосовой ассистент для ПК",
-    group(ArgGroup::new("mode").args(["check", "stop", "restart", "bench", "enroll", "voice_test", "enroll_from", "record", "say", "set_api_key", "forget_api_key", "ask"]))
+    group(ArgGroup::new("mode").args(["check", "stop", "restart", "bench", "enroll", "voice_test", "enroll_from", "record", "say", "set_api_key", "forget_api_key", "ask", "sleep"]))
 )]
 struct Cli {
     /// Проверить окружение, конфиг и модели, напечатать отчёт и выйти.
@@ -55,6 +56,12 @@ struct Cli {
     /// нужен ключ API). Команды, которые она попросит, только называются.
     #[arg(long, value_name = "TEXT")]
     ask: Option<String>,
+
+    /// Разобрать журнал разговоров сейчас («сон» долгой памяти), включая
+    /// сегодняшний день, и показать, что в памяти. Джарвис должен быть
+    /// остановлен (jarvis --stop).
+    #[arg(long)]
+    sleep: bool,
 
     /// Замеры слуха на WAV-файлах (по умолчанию — tests/fixtures).
     #[arg(long, value_name = "WAV", num_args = 0..)]
@@ -189,6 +196,9 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
     }
     if let Some(question) = &cli.ask {
         return ask::run(&root, &config, question);
+    }
+    if cli.sleep {
+        return sleep_cli::run(&root, &config);
     }
     if let Some(text) = &cli.say {
         return say::run(

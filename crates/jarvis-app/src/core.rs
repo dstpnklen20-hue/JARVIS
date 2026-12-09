@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ use jarvis_app::resolver::{
     hotword_phrases, is_builtin, is_dialog_pair, spoken_phrase,
 };
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
+use jarvis_app::sleep::{self as dream_sleep, Dream, SleepState, Task as SleepTask};
 use jarvis_app::speech::{self, Speech, SpeechEvent};
 use jarvis_app::spend::{Ledger, today_text};
 use jarvis_app::system::PlatformSystem;
@@ -96,6 +98,8 @@ pub enum CoreMsg {
     Speech(SpeechEvent),
     /// Поток нейросети.
     Brain(BrainEvent),
+    /// «Сон» закончил разбор журнала (или не смог — почему).
+    Sleep(Result<(Dream, jarvis_llm::AssistantTurn), String>),
     /// Заметка для диктовки открыта и видна (или нет — почему).
     NoteReady(Result<(), String>),
     /// Надиктованное записано в заметку (или нет — почему).
@@ -344,6 +348,11 @@ enum VoiceNote {
     Status,
 }
 
+/// «Сон» не удался — следующая попытка не раньше.
+const SLEEP_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Разбирать нечего — проверить снова не раньше.
+const SLEEP_NOTHING_PAUSE: Duration = Duration::from_secs(30 * 60);
+
 /// Не меньше стольких секунд ждать открытия заметки (браузер, страница Keep).
 const NOTE_MIN_WAIT: Duration = Duration::from_secs(5);
 /// После того как заметка точно готова — ещё столько до «Слушаю, сэр».
@@ -484,6 +493,14 @@ pub struct Core {
     memory_forget: VecDeque<MemoryRequest>,
     /// «Забудь», о котором сейчас спрашиваем.
     memory_pending: Option<MemoryRequest>,
+    /// Папка данных (память, журнал разговоров).
+    data_dir: PathBuf,
+    /// Последнее обращение к Джарвису — «сон» ждёт тишины.
+    last_activity: Instant,
+    /// Идёт «сон»: что разбирается и как прервать.
+    sleep_job: Option<(SleepTask, Arc<AtomicBool>)>,
+    /// Раньше этого «сон» не проверять (после неудачи — через час).
+    sleep_next: Instant,
     /// Номер вызова команды нейросети, которая сейчас выполняется: её итог
     /// (из журнала) уходит нейросети.
     llm_tool: RefCell<Option<String>>,
@@ -644,6 +661,10 @@ impl Core {
             memory,
             memory_forget: VecDeque::new(),
             memory_pending: None,
+            data_dir: p.data_dir.clone(),
+            last_activity: Instant::now(),
+            sleep_job: None,
+            sleep_next: Instant::now(),
             llm_tool: RefCell::new(None),
             text_window: None,
             text_window_close_at: None,
@@ -684,6 +705,7 @@ impl Core {
                 Ok(CoreMsg::PlaySound(sound)) => self.play_sound(&sound),
                 Ok(CoreMsg::Speech(event)) => self.on_speech(event),
                 Ok(CoreMsg::Brain(event)) => self.on_brain(event),
+                Ok(CoreMsg::Sleep(result)) => self.on_sleep(result),
                 Ok(CoreMsg::NoteReady(result)) => self.on_note_ready(result),
                 Ok(CoreMsg::NoteDone(result)) => self.on_note_done(result),
                 Ok(CoreMsg::Claude { generation, event }) => self.on_claude(generation, event),
@@ -724,6 +746,7 @@ impl Core {
         self.tick_claude(now);
         self.tick_timers(now);
         self.tick_startup(now);
+        self.tick_sleep(now);
         if self.text_window_close_at.is_some_and(|at| now >= at) {
             self.text_window_close_at = None;
             if let Some(window) = self.text_window.take() {
@@ -856,6 +879,7 @@ impl Core {
         }
         self.apply(Event::WakeWord);
         if answering {
+            self.last_activity = Instant::now();
             self.after_wake = true;
             self.wake_utterance = None;
             // Пока человек договаривает команду, голос успеет загрузиться —
@@ -1045,6 +1069,7 @@ impl Core {
 
     fn command(&mut self, id: String, text: String, score: f32, slots: SlotValues, at: Instant) {
         self.early.clear();
+        self.last_activity = Instant::now();
         let heard = Heard {
             text,
             score,
@@ -2439,6 +2464,7 @@ impl Core {
     }
 
     fn ask_llm(&mut self, text: &str, now: Instant) {
+        self.last_activity = now;
         let question = self.resolver.strip_wake(text);
         let Some(brain) = &self.brain else {
             return;
@@ -2838,6 +2864,136 @@ impl Core {
         outcome
     }
 
+    // ---------- «сон» ----------
+
+    /// Пора ли разобрать журнал: Джарвис простаивает `memory.sleep_idle_mins`
+    /// и есть неразобранные прошедшие дни. Разбор — в своём потоке.
+    fn tick_sleep(&mut self, now: Instant) {
+        let config = &self.config.memory;
+        if self.sleep_job.is_some()
+            || now < self.sleep_next
+            || !config.sleep
+            || self.memory.is_none()
+            || self.brain.is_none()
+        {
+            return;
+        }
+        let idle = Duration::from_secs(u64::from(config.sleep_idle_mins) * 60);
+        let quiet = matches!(self.state, State::Idle | State::Paused)
+            && self.answer.is_none()
+            && self.executing.is_none()
+            && self.pending.is_none();
+        if !quiet || now.duration_since(self.last_activity) < idle {
+            return;
+        }
+        let log = DayLog::open(&self.data_dir, config.encrypt);
+        let task = SleepState::load(&self.data_dir)
+            .and_then(|state| dream_sleep::next_task(&log, &state, local_now().date(), false));
+        let task = match task {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                // Новое появится только после разговора — он сбросит тишину.
+                self.sleep_next = now + SLEEP_NOTHING_PAUSE;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %jarvis_core::error_chain(&e), "«сон»: журнал не прочитан");
+                self.sleep_next = now + SLEEP_RETRY;
+                return;
+            }
+        };
+        let Some(memory) = self.memory.as_ref() else {
+            return;
+        };
+        let message = dream_sleep::task_message(&task, memory);
+        tracing::info!(
+            day = %task.day,
+            from = task.start + 1,
+            to = task.end,
+            model = %config.model,
+            "«сон»: разбираю журнал"
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let events = self.events.clone();
+        let full_config = self.config.clone();
+        let spawned = std::thread::Builder::new()
+            .name("jarvis-sleep".into())
+            .spawn(move || {
+                let result = dream_sleep::sleep_model(&full_config)
+                    .map_err(dream_sleep::SleepError::Llm)
+                    .and_then(|model| dream_sleep::dream(model.as_ref(), &message, &flag))
+                    .map_err(|e| jarvis_core::error_chain(&e));
+                let _ = events.send(CoreMsg::Sleep(result));
+            });
+        match spawned {
+            Ok(_) => self.sleep_job = Some((task, cancel)),
+            Err(e) => {
+                tracing::error!(error = %e, "«сон»: поток не запустился");
+                self.sleep_next = now + SLEEP_RETRY;
+            }
+        }
+    }
+
+    fn on_sleep(&mut self, result: Result<(Dream, jarvis_llm::AssistantTurn), String>) {
+        let Some((task, _)) = self.sleep_job.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let (dream, turn) = match result {
+            Ok(done) => done,
+            Err(why) => {
+                tracing::warn!(error = %why, "«сон» не удался — попробую позже");
+                self.sleep_next = now + SLEEP_RETRY;
+                return;
+            }
+        };
+        if let Some(brain) = &self.brain {
+            brain.record_spend(turn.model.clone(), turn.usage);
+        }
+        let Some(memory) = self.memory.as_mut() else {
+            return;
+        };
+        let config = &self.config.memory;
+        let log = DayLog::open(&self.data_dir, config.encrypt);
+        match dream_sleep::finish(
+            memory,
+            &log,
+            &self.data_dir,
+            config.encrypt,
+            &task,
+            &dream,
+            local_now(),
+            config.keep_days,
+        ) {
+            Ok(done) => {
+                let s = &done.stats;
+                tracing::info!(
+                    day = %task.day,
+                    exchanges = task.end - task.start,
+                    added = s.added,
+                    updated = s.updated,
+                    confirmed = s.confirmed,
+                    archived = s.archived,
+                    diary = s.diary,
+                    skipped = s.skipped.len(),
+                    removed_days = done.removed_days,
+                    "«сон»: память обновлена"
+                );
+                for why in &s.skipped {
+                    tracing::info!(%why, "«сон»: действие пропущено");
+                }
+                // Есть ещё дни — следующий сразу (тишина та же).
+                self.sleep_next = now;
+                self.send_memory_block();
+            }
+            Err(e) => {
+                tracing::error!(error = %jarvis_core::error_chain(&e), "«сон»: память не записана");
+                self.sleep_next = now + SLEEP_RETRY;
+            }
+        }
+    }
+
     fn journal_answer(&self, answer: &AnswerTurn, error: Option<String>) {
         let approval = Approval {
             heard: Heard {
@@ -2900,6 +3056,9 @@ impl Core {
 
     fn emergency_stop(&mut self, stop: Stop) {
         tracing::warn!(source = stop.source(), "аварийная остановка");
+        if let Some((_, cancel)) = &self.sleep_job {
+            cancel.store(true, Ordering::Release);
+        }
         // Горячая клавиша — всё, включая задачу Клоду; «стоп» голосом её не
         // трогает (для этого «отмени задачу»): им часто прерывают речь.
         if stop == Stop::Hotkey {
