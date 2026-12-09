@@ -234,11 +234,14 @@ pub struct Llm {
     /// Сообщать нейросети заголовок активного окна и программу (уходит на
     /// сервер вместе с вопросом).
     pub share_window: bool,
+    /// Курс для показа расхода в рублях; 0 — показывать в долларах.
+    pub rub_per_usd: f64,
 }
 
 pub const LLM_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const LLM_THINKING: [&str; 2] = ["adaptive", "between_tools"];
 pub const LLM_AUTH: [&str; 2] = ["api_key", "bearer"];
+pub const RUB_PER_USD_RANGE: std::ops::RangeInclusive<f64> = 0.0..=10_000.0;
 pub const LLM_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 256..=8192;
 pub const LLM_MEMORY_MINS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
 pub const LLM_MIN_WORDS_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
@@ -541,6 +544,14 @@ impl Config {
             format!(
                 "«{}» — адрес вида https://сервер или пусто (напрямую в Anthropic)",
                 self.llm.server
+            ),
+        );
+        check(
+            RUB_PER_USD_RANGE.contains(&self.llm.rub_per_usd),
+            "llm.rub_per_usd",
+            format!(
+                "{} — курс рубля к доллару (0 — показывать в долларах)",
+                self.llm.rub_per_usd
             ),
         );
         check(

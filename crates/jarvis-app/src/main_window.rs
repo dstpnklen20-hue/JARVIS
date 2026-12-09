@@ -199,6 +199,8 @@ pub struct WindowModel {
     pub mic: Option<String>,
     pub task: Option<Box<TaskPanel>>,
     pub timers: Vec<Timer>,
+    /// Расход на нейросеть за сегодня — в строке «Нейросети».
+    pub llm_spend: Option<String>,
     /// Панель задачи изменилась, а окну ещё не отправлена (не чаще
     /// [`TASK_EVERY`] — Клод бывает быстр).
     task_dirty: bool,
@@ -217,6 +219,7 @@ impl Default for WindowModel {
             mic: None,
             task: None,
             timers: Vec::new(),
+            llm_spend: None,
             task_dirty: false,
             task_due: Instant::now(),
             usage: None,
@@ -238,7 +241,7 @@ impl WindowModel {
             "heard": self.heard,
             "status": {
                 "mic": self.mic_status(),
-                "ai": ai_status(config),
+                "ai": ai_status(config, self.llm_spend.as_deref()),
                 "res": self.resources(),
             },
             "task": self.task_json(Instant::now()),
@@ -470,14 +473,21 @@ fn problem_text(indicator: &Indicator) -> Value {
 }
 
 /// «Нейросети»: распознавание всегда; Claude — включён ли и есть ли ключ.
-pub fn ai_status(config: &Config) -> Value {
+/// `spend` — расход за сегодня («сегодня $0.034»).
+pub fn ai_status(config: &Config, spend: Option<&str>) -> Value {
     let llm = &config.llm;
     if !llm.enabled {
         return json!({ "level": "ok", "text": "Zipformer · Claude выключен" });
     }
     let model = model_title(&llm.model);
     match jarvis_llm::secrets::api_key() {
-        Ok(Some(_)) => json!({ "level": "ok", "text": format!("Zipformer · {model}") }),
+        Ok(Some(_)) => {
+            let text = match spend {
+                Some(spend) => format!("Zipformer · {model} · {spend}"),
+                None => format!("Zipformer · {model}"),
+            };
+            json!({ "level": "ok", "text": text })
+        }
         Ok(None) => json!({ "level": "warn", "text": format!("Zipformer · {model}: нет ключа") }),
         Err(_) => json!({ "level": "warn", "text": "Zipformer · хранилище ключей недоступно" }),
     }

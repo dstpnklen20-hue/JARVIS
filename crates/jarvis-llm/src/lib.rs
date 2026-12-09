@@ -19,8 +19,10 @@ pub mod sentences;
 pub mod sse;
 pub mod tools;
 pub mod turn;
+pub mod usage;
 
 pub use turn::{AssistantTurn, ToolCall};
+pub use usage::Usage;
 
 /// Запрос к модели.
 #[derive(Debug, Clone, Copy)]

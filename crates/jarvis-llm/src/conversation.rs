@@ -154,6 +154,7 @@ mod tests {
                 .collect(),
             stop_reason: "end_turn".into(),
             model: "m".into(),
+            usage: crate::Usage::default(),
         }
     }
 

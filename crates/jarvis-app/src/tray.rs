@@ -79,6 +79,8 @@ pub enum UiMsg {
     Task(Option<Box<jarvis_app::task_panel::TaskPanel>>),
     /// Идущие таймеры.
     Timers(Vec<jarvis_app::timer::Timer>),
+    /// Расход на нейросеть за сегодня («сегодня $0.034»); `None` — ответов не было.
+    LlmSpend(Option<String>),
 }
 
 /// Действие пользователя в меню.

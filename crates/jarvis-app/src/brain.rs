@@ -19,6 +19,7 @@ use jarvis_llm::tools::{CommandRequest, ToolCommand, parse_call, tool_definition
 use jarvis_llm::{LanguageModel, LlmError, Request, persona};
 
 use crate::resolver::spoken_phrase;
+use crate::spend::{AnswerCost, Ledger, Spend};
 
 /// Что пошло не так — от этого зависит, что сказать.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +57,12 @@ pub enum BrainEvent {
         generation: u64,
         failure: Failure,
     },
+    /// Расход: при запуске (итог за сегодня) и после каждого ответа —
+    /// приходит раньше `Done`/`Failed` этого ответа.
+    Spent {
+        answer: Option<AnswerCost>,
+        today: Spend,
+    },
 }
 
 pub type BrainSink = Box<dyn Fn(BrainEvent) + Send>;
@@ -83,6 +90,7 @@ impl Brain {
         factory: ModelFactory,
         commands: Vec<ToolCommand>,
         memory: Duration,
+        ledger: Option<Ledger>,
         events: BrainSink,
     ) -> std::io::Result<Self> {
         let (requests, rx) = mpsc::channel();
@@ -90,7 +98,7 @@ impl Brain {
         let flag = Arc::clone(&cancel);
         std::thread::Builder::new()
             .name("jarvis-llm".into())
-            .spawn(move || worker(factory, commands, memory, events, rx, &flag))?;
+            .spawn(move || worker(factory, commands, memory, ledger, events, rx, &flag))?;
         Ok(Self { requests, cancel })
     }
 
@@ -127,10 +135,17 @@ fn worker(
     factory: ModelFactory,
     mut commands: Vec<ToolCommand>,
     memory: Duration,
+    mut ledger: Option<Ledger>,
     events: BrainSink,
     rx: Receiver<BrainRequest>,
     cancel: &AtomicBool,
 ) {
+    if let Some(ledger) = ledger.as_mut() {
+        events(BrainEvent::Spent {
+            answer: None,
+            today: ledger.today(local_now()),
+        });
+    }
     let mut model: Option<Box<dyn LanguageModel>> = None;
     let mut conversation = Conversation::new(memory);
     let mut tools = vec![tool_definition(&commands)];
@@ -201,6 +216,28 @@ fn worker(
                         }
                     },
                 );
+                if let (Ok(turn), Some(ledger)) = (&result, ledger.as_mut())
+                    && !turn.usage.is_empty()
+                {
+                    let now = local_now();
+                    let cost = ledger.record(now, &turn.model, &turn.usage);
+                    let today = ledger.today(now);
+                    tracing::info!(
+                        model = %turn.model,
+                        input = turn.usage.input,
+                        cache_read = turn.usage.cache_read,
+                        cache_write = turn.usage.cache_write,
+                        output = turn.usage.output,
+                        usd = cost.usd,
+                        today_usd = today.usd,
+                        today_answers = today.answers,
+                        "расход нейросети"
+                    );
+                    events(BrainEvent::Spent {
+                        answer: Some(cost),
+                        today,
+                    });
+                }
                 match result {
                     Ok(turn) if turn.refused() => {
                         tracing::info!(model = %turn.model, "нейросеть отказалась отвечать");
@@ -450,6 +487,7 @@ mod tests {
             }
             .into(),
             model: "fake".into(),
+            usage: jarvis_llm::Usage::default(),
         }
     }
 
@@ -481,6 +519,7 @@ mod tests {
             factory,
             commands(),
             Duration::from_secs(300),
+            Some(Ledger::in_memory(local_now())),
             Box::new(move |e| {
                 let _ = tx.send(e);
             }),
@@ -495,7 +534,7 @@ mod tests {
         loop {
             match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 BrainEvent::Sentence { text, .. } => sentences.push(text),
-                BrainEvent::Text { .. } => {}
+                BrainEvent::Text { .. } | BrainEvent::Spent { .. } => {}
                 BrainEvent::Done { commands, .. } => return (sentences, Ok(commands)),
                 BrainEvent::Failed { failure, .. } => return (sentences, Err(failure)),
             }
@@ -561,12 +600,41 @@ mod tests {
     }
 
     #[test]
+    fn spend_is_reported_at_start_and_before_the_answer_ends() {
+        let mut answer = turn("Да, сэр.", &[]);
+        answer.model = "claude-sonnet-5".into();
+        answer.usage = jarvis_llm::Usage {
+            input: 1000,
+            output: 1000,
+            cache_write: 0,
+            cache_read: 0,
+        };
+        let (brain, rx, _) = spawn(vec![Ok(answer)]);
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), BrainEvent::Spent { answer: None, today } if today.answers == 0));
+        brain.ask(1, "вопрос".into(), None);
+        let spent = loop {
+            match next() {
+                BrainEvent::Spent { answer, today } => break (answer, today),
+                BrainEvent::Done { .. } => panic!("Done раньше расхода"),
+                _ => {}
+            }
+        };
+        let cost = spent.0.unwrap();
+        assert!((cost.usd.unwrap() - 0.012).abs() < 1e-9);
+        assert_eq!(spent.1.answers, 1);
+        // Остаток текста — и конец ответа.
+        while !matches!(next(), BrainEvent::Done { .. }) {}
+    }
+
+    #[test]
     fn missing_key_is_reported() {
         let (tx, rx) = mpsc::channel();
         let brain = Brain::spawn(
             Box::new(|| Err(LlmError::NoKey)),
             commands(),
             Duration::from_secs(300),
+            None,
             Box::new(move |e| {
                 let _ = tx.send(e);
             }),

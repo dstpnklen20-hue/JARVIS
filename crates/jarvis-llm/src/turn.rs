@@ -10,6 +10,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::LlmError;
+use crate::usage::Usage;
 
 /// Вызов инструмента моделью.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +32,8 @@ pub struct AssistantTurn {
     pub stop_reason: String,
     /// Модель, которая ответила (после запасного варианта — другая).
     pub model: String,
+    /// Сколько токенов ушло на запрос.
+    pub usage: Usage,
 }
 
 impl AssistantTurn {
@@ -53,6 +56,7 @@ pub struct TurnBuilder {
     text: String,
     stop_reason: String,
     model: String,
+    usage: Usage,
 }
 
 impl TurnBuilder {
@@ -70,6 +74,7 @@ impl TurnBuilder {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
+                self.usage.update(&v["message"]["usage"]);
             }
             "content_block_start" => {
                 let index = index(&v)?;
@@ -141,6 +146,7 @@ impl TurnBuilder {
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
                     self.stop_reason = reason.to_owned();
                 }
+                self.usage.update(&v["usage"]);
             }
             "message_stop" => {}
             "error" => {
@@ -194,6 +200,7 @@ impl TurnBuilder {
             tool_calls,
             stop_reason: self.stop_reason,
             model: self.model,
+            usage: self.usage,
         }
     }
 }
@@ -243,6 +250,15 @@ mod tests {
         assert!(turn.text.starts_with("Тони Старк"), "{}", turn.text);
         assert_eq!(turn.stop_reason, "end_turn");
         assert_eq!(turn.model, "claude-sonnet-5-5");
+        assert_eq!(
+            turn.usage,
+            crate::Usage {
+                input: 120,
+                output: 40,
+                cache_write: 0,
+                cache_read: 3400
+            }
+        );
         assert_eq!(turn.blocks[0]["type"], "thinking");
         assert_eq!(turn.blocks[0]["signature"], "sig-123");
         assert_eq!(turn.blocks[1]["type"], "text");

@@ -9,6 +9,7 @@ pub mod resolver;
 pub mod selfcheck;
 pub mod simulate;
 pub mod speech;
+pub mod spend;
 pub mod system;
 pub mod task_panel;
 pub mod timer;

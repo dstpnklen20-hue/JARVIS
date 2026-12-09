@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use jarvis_actions::{
@@ -29,6 +29,7 @@ use jarvis_app::resolver::{
 };
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::speech::{self, Speech, SpeechEvent};
+use jarvis_app::spend::{Ledger, today_text};
 use jarvis_app::system::PlatformSystem;
 use jarvis_app::task_panel::{Stage, TaskPanel};
 use jarvis_app::timer::{self, Timers};
@@ -147,6 +148,8 @@ pub struct CoreParams {
     pub permissions: PermissionStore,
     pub journal: Option<ActionJournal>,
     pub config: Config,
+    /// Папка данных: журнал расхода нейросети.
+    pub data_dir: PathBuf,
     /// Для перезагрузки команд: папка команд, слова активации.
     pub commands_dir: PathBuf,
     pub wake_matcher: WakeMatcher,
@@ -541,7 +544,7 @@ impl Core {
             .config
             .llm
             .enabled
-            .then(|| spawn_brain(&p.config, &p.registry, events.clone()))
+            .then(|| spawn_brain(&p.config, &p.registry, &p.data_dir, events.clone()))
             .flatten();
         let nlu = &p.config.nlu;
         Ok(Self {
@@ -2452,6 +2455,12 @@ impl Core {
                     answer.failure = Some(failure);
                 }
             }
+            BrainEvent::Spent { today, .. } => {
+                self.send_ui(UiMsg::LlmSpend(today_text(
+                    &today,
+                    self.config.llm.rub_per_usd,
+                )));
+            }
             _ => {} // устаревший ответ
         }
     }
@@ -3152,7 +3161,12 @@ fn sentence(text: &str) -> String {
 const LLM_JOURNAL_ID: &str = "llm";
 
 /// Поток нейросети: ключ — из хранилища ОС при первом вопросе.
-fn spawn_brain(config: &Config, registry: &Registry, events: Sender<CoreMsg>) -> Option<Brain> {
+fn spawn_brain(
+    config: &Config,
+    registry: &Registry,
+    data_dir: &Path,
+    events: Sender<CoreMsg>,
+) -> Option<Brain> {
     let llm = &config.llm;
     let settings = ClaudeSettings {
         model: llm.model.clone(),
@@ -3174,6 +3188,7 @@ fn spawn_brain(config: &Config, registry: &Registry, events: Sender<CoreMsg>) ->
         factory,
         tool_commands(registry),
         memory,
+        Some(Ledger::open(data_dir, jarvis_app::brain::local_now())),
         Box::new(move |event| {
             let _ = events.send(CoreMsg::Brain(event));
         }),

@@ -168,7 +168,9 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
             None
         }
     };
+    let data_dir = crate::hearing::data_dir(root, &config);
     let params = CoreParams {
+        data_dir,
         settings: PipelineSettings {
             device: config.audio.input_device_name().map(str::to_owned),
             raw_input: config.audio.raw_input,
@@ -242,6 +244,16 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                 }
                 // Отправляется окну в свой срок (ниже) — не чаще 4 раз в секунду.
                 UiMsg::Task(task) => model.set_task(task),
+                UiMsg::LlmSpend(spend) => {
+                    model.llm_spend = spend;
+                    if let Some(w) = &window {
+                        let ai = crate::main_window::ai_status(
+                            &window_config,
+                            model.llm_spend.as_deref(),
+                        );
+                        w.update(&json!({ "status": { "ai": ai } }));
+                    }
+                }
                 UiMsg::Timers(timers) => {
                     model.timers = timers;
                     if let Some(w) = &window {
@@ -270,7 +282,7 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                     PageMsg::Autostart { on } => tray.set_autostart(autostart::set(on)),
                     PageMsg::ApiKey { key } => {
                         let note = save_api_key(&key);
-                        w.update(&json!({ "note": note, "status": { "ai": crate::main_window::ai_status(&window_config) } }));
+                        w.update(&json!({ "note": note, "status": { "ai": crate::main_window::ai_status(&window_config, model.llm_spend.as_deref()) } }));
                     }
                     PageMsg::Commands => {
                         let _ = core_tx.send(CoreMsg::WindowCommands);

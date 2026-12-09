@@ -62,6 +62,10 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
         factory,
         tool_commands(&registry),
         Duration::from_secs(60),
+        Some(jarvis_app::spend::Ledger::open(
+            &crate::hearing::data_dir(root, config),
+            jarvis_app::brain::local_now(),
+        )),
         Box::new(move |e| {
             let _ = tx.send(e);
         }),
@@ -80,6 +84,7 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
     let mut first_audio = None;
     let mut done = false;
     let mut failed = None;
+    let mut spent = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(BrainEvent::Text { text, .. }) => {
@@ -117,6 +122,11 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
                 failed = Some(failure);
                 done = true;
             }
+            Ok(BrainEvent::Spent {
+                answer: Some(cost),
+                today,
+            }) => spent = Some((cost, today)),
+            Ok(BrainEvent::Spent { answer: None, .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => done = true,
         }
@@ -131,6 +141,12 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
         }
     }
     println!();
+    if let Some((cost, today)) = &spent {
+        println!(
+            "{}",
+            jarvis_app::spend::answer_text(cost, today, config.llm.rub_per_usd)
+        );
+    }
     if let Some(failure) = failed {
         anyhow::bail!("нейросеть не ответила: {failure:?}");
     }
