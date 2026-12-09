@@ -218,7 +218,7 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
         while let Ok(msg) = ui_rx.try_recv() {
             match msg {
                 UiMsg::ShowWindow => show_window = true,
-                UiMsg::Commands(list) => {
+                UiMsg::Commands(list) | UiMsg::Page(list) => {
                     if let Some(w) = &window {
                         w.update(&list);
                     }
@@ -330,6 +330,12 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                         if let Some(action) = action {
                             let _ = core_tx.send(CoreMsg::Panel(action));
                         }
+                    }
+                    PageMsg::Memory => {
+                        let _ = core_tx.send(CoreMsg::WindowMemory);
+                    }
+                    PageMsg::MemoryEdit { action, id } => {
+                        let _ = core_tx.send(CoreMsg::MemoryEdit { action, id });
                     }
                     PageMsg::TimerCancel { id } => {
                         let _ = core_tx.send(CoreMsg::Panel(PanelAction::TimerCancel(id)));

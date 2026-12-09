@@ -79,6 +79,15 @@ pub enum PageMsg {
     TimerCancel {
         id: u64,
     },
+    /// Открыт раздел «Память» (или вкладка настроек — для строки-сводки).
+    Memory,
+    /// Кнопка раздела «Память»: `confirm` / `forget` (с `id`), `forget_all`,
+    /// `sleep_now`, `canon`.
+    MemoryEdit {
+        action: String,
+        #[serde(default)]
+        id: Option<u32>,
+    },
 }
 
 impl PageMsg {
@@ -99,6 +108,8 @@ impl PageMsg {
             PageMsg::TogglePause => "toggle_pause",
             PageMsg::Task { .. } => "task",
             PageMsg::TimerCancel { .. } => "timer_cancel",
+            PageMsg::Memory => "memory",
+            PageMsg::MemoryEdit { .. } => "memory_edit",
         }
     }
 }
@@ -465,6 +476,108 @@ fn journal_item(entry: &Value) -> Value {
     })
 }
 
+/// Что показать в разделе «Память».
+#[derive(Debug, Default)]
+pub struct MemoryView<'a> {
+    /// `None` — память выключена или не открылась.
+    pub memory: Option<&'a jarvis_app::memory::Memory>,
+    /// Почему памяти нет (для `memory = None`).
+    pub off_reason: Option<String>,
+    /// Дней журнала ждут разбора; `None` — не прочитано.
+    pub pending_days: Option<usize>,
+    /// «Сон» сейчас идёт.
+    pub sleeping: bool,
+    /// «Разобрать сейчас» возможен (нейросеть и «сон» включены).
+    pub can_sleep: bool,
+    /// Итог последнего действия.
+    pub note: Option<String>,
+}
+
+/// Раздел «Память»: факты (новые сверху), дневник, канон, сводка.
+pub fn memory_json(view: &MemoryView<'_>) -> Value {
+    use jarvis_app::memory::Source;
+    use jarvis_app::timer::plural;
+    let Some(memory) = view.memory else {
+        let reason = view.off_reason.as_deref().unwrap_or("память выключена");
+        return json!({ "memory": {
+            "enabled": false,
+            "summary": reason,
+            "note": view.note,
+        } });
+    };
+    let mut facts: Vec<_> = memory.facts().iter().collect();
+    facts.sort_by_key(|f| std::cmp::Reverse(f.id));
+    let unconfirmed = facts.iter().filter(|f| !f.confirmed).count();
+    let n = facts.len() as u64;
+    let mut summary = format!("{n} {}", plural(n, "факт", "факта", "фактов"));
+    if unconfirmed > 0 {
+        summary.push_str(&format!(" · не подтверждено {unconfirmed}"));
+    }
+    let facts: Vec<Value> = facts
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "text": f.text,
+                "confirmed": f.confirmed,
+                "important": f.importance >= 3,
+                "source": match f.source {
+                    Source::Voice => "голосом",
+                    Source::Sleep => "«сон»",
+                    Source::Hand => "вручную",
+                },
+                "when": short_when(&f.updated),
+            })
+        })
+        .collect();
+    let diary: Vec<Value> = memory
+        .diary()
+        .iter()
+        .rev()
+        .map(|e| json!({ "date": short_when(&e.date), "text": e.text }))
+        .collect();
+    let canon = memory.canon();
+    let canon_text = if canon.text.is_empty() {
+        "пусто — то, что Джарвис должен знать всегда, впишите сами".to_owned()
+    } else {
+        let chars = canon.text.chars().count() as u64;
+        let mut text = format!("{chars} {}", plural(chars, "знак", "знака", "знаков"));
+        if canon.truncated {
+            text.push_str(" — обрезан до 4000");
+        }
+        if canon.secret_lines > 0 {
+            text.push_str(&format!(
+                " · строк не отправлено (похожи на секреты): {}",
+                canon.secret_lines
+            ));
+        }
+        text
+    };
+    json!({ "memory": {
+        "enabled": true,
+        "summary": summary,
+        "count": n,
+        "max": memory.max_facts(),
+        "unconfirmed": unconfirmed,
+        "facts": facts,
+        "diary": diary,
+        "canon": canon_text,
+        "pending_days": view.pending_days,
+        "sleeping": view.sleeping,
+        "can_sleep": view.can_sleep,
+        "note": view.note,
+    } })
+}
+
+/// «2026-12-09T21:05:00+04:00» → «09.12 21:05»; «2026-12-09» → «09.12».
+fn short_when(stamp: &str) -> String {
+    match (stamp.get(5..7), stamp.get(8..10), stamp.get(11..16)) {
+        (Some(month), Some(day), Some(clock)) => format!("{day}.{month} {clock}"),
+        (Some(month), Some(day), None) => format!("{day}.{month}"),
+        _ => stamp.to_owned(),
+    }
+}
+
 fn problem_text(indicator: &Indicator) -> Value {
     match indicator {
         Indicator::Problem(why) => json!(why),
@@ -516,6 +629,59 @@ fn model_title(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_view_lists_facts_newest_first_with_summary() {
+        use jarvis_app::memory::Memory;
+        use jarvis_app::sleep::{Dream, DreamOp};
+        let now = time::OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
+        let mut m = Memory::in_memory(300);
+        m.remember("Пары по средам в десять", 3, None, now)
+            .unwrap()
+            .unwrap();
+        m.apply_dream(
+            &Dream {
+                ops: vec![DreamOp::Add {
+                    text: "Любит крепкий чай".into(),
+                    importance: 1,
+                }],
+                diary: Some("Обсуждали расписание.".into()),
+            },
+            now.date(),
+            now,
+        )
+        .unwrap();
+        let view = MemoryView {
+            memory: Some(&m),
+            pending_days: Some(1),
+            can_sleep: true,
+            ..MemoryView::default()
+        };
+        let v = &memory_json(&view)["memory"];
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["summary"], "2 факта · не подтверждено 1");
+        assert_eq!(v["facts"][0]["text"], "Любит крепкий чай");
+        assert_eq!(v["facts"][0]["confirmed"], false);
+        assert_eq!(v["facts"][0]["source"], "«сон»");
+        assert_eq!(v["facts"][1]["important"], true);
+        assert_eq!(v["diary"][0]["text"], "Обсуждали расписание.");
+        assert_eq!(v["pending_days"], 1);
+        assert!(v["canon"].as_str().unwrap().starts_with("пусто"));
+
+        let off = memory_json(&MemoryView {
+            off_reason: Some("память выключена в настройках".into()),
+            ..MemoryView::default()
+        });
+        assert_eq!(off["memory"]["enabled"], false);
+        assert_eq!(off["memory"]["summary"], "память выключена в настройках");
+    }
+
+    #[test]
+    fn short_when_reads_stamps_and_dates() {
+        assert_eq!(short_when("2026-12-09T21:05:00+04:00"), "09.12 21:05");
+        assert_eq!(short_when("2026-12-09"), "09.12");
+        assert_eq!(short_when("вчера"), "вчера");
+    }
 
     #[test]
     fn model_titles_read_like_names() {

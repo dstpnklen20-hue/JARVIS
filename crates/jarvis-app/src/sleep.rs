@@ -148,6 +148,17 @@ pub fn next_task(
     Ok(None)
 }
 
+/// Сколько дней журнала ещё ждут разбора (с сегодняшним) — для окна.
+pub fn pending_days(log: &DayLog, state: &SleepState) -> Result<usize, MemoryError> {
+    let mut pending = 0;
+    for day in log.days() {
+        if log.read(day)?.len() > state.processed(day) {
+            pending += 1;
+        }
+    }
+    Ok(pending)
+}
+
 fn trimmed(exchange: &Exchange) -> Exchange {
     let cut = |s: &str| {
         if s.chars().count() > PIECE_MAX_CHARS {
@@ -467,6 +478,11 @@ mod tests {
         let more = next_task(&log, &state, d2, false).unwrap().unwrap();
         assert_eq!((more.start, more.end), (2, 3));
         assert_eq!(more.exchanges[0].question, "г");
+        // Ждут разбора: дописанный d1 и сегодняшний d2.
+        assert_eq!(pending_days(&log, &state).unwrap(), 2);
+        state.mark(d1, 3);
+        state.mark(d2, 1);
+        assert_eq!(pending_days(&log, &state).unwrap(), 0);
     }
 
     #[test]

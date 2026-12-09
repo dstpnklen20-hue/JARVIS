@@ -115,6 +115,13 @@ pub enum CoreMsg {
     ReloadCommands,
     /// Главное окно просит список команд с разрешениями.
     WindowCommands,
+    /// Главное окно просит раздел «Память».
+    WindowMemory,
+    /// Кнопка раздела «Память» (см. `PageMsg::MemoryEdit`).
+    MemoryEdit {
+        action: String,
+        id: Option<u32>,
+    },
     /// Редактор команд изменил личный пакет — перечитать команды.
     CommandsChanged,
     /// Главное окно: «ask» (сбросить решение), «always» или «never».
@@ -352,6 +359,38 @@ enum VoiceNote {
 const SLEEP_RETRY: Duration = Duration::from_secs(60 * 60);
 /// Разбирать нечего — проверить снова не раньше.
 const SLEEP_NOTHING_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// «Разобрать сейчас»: не больше стольких частей журнала за раз.
+const MANUAL_SLEEP_ROUNDS: u32 = 20;
+
+/// Итог «Разобрать сейчас» по всем частям.
+#[derive(Debug, Default)]
+struct ManualSleep {
+    rounds: u32,
+    added: usize,
+    updated: usize,
+    archived: usize,
+    diary: usize,
+}
+
+impl ManualSleep {
+    fn add(&mut self, stats: &jarvis_app::memory::DreamStats) {
+        self.rounds += 1;
+        self.added += stats.added;
+        self.updated += stats.updated + stats.confirmed;
+        self.archived += stats.archived;
+        self.diary += usize::from(stats.diary);
+    }
+
+    fn summary(&self) -> String {
+        if self.rounds == 0 {
+            return "Разбирать нечего: весь журнал уже разобран".into();
+        }
+        format!(
+            "Разобрано: новых фактов {}, обновлено {}, убрано {}, записей дневника {}",
+            self.added, self.updated, self.archived, self.diary
+        )
+    }
+}
 
 /// Не меньше стольких секунд ждать открытия заметки (браузер, страница Keep).
 const NOTE_MIN_WAIT: Duration = Duration::from_secs(5);
@@ -501,6 +540,8 @@ pub struct Core {
     sleep_job: Option<(SleepTask, Arc<AtomicBool>)>,
     /// Раньше этого «сон» не проверять (после неудачи — через час).
     sleep_next: Instant,
+    /// «Разобрать сейчас» из окна: итог копится по частям и уходит окну.
+    sleep_manual: Option<ManualSleep>,
     /// Номер вызова команды нейросети, которая сейчас выполняется: её итог
     /// (из журнала) уходит нейросети.
     llm_tool: RefCell<Option<String>>,
@@ -665,6 +706,7 @@ impl Core {
             last_activity: Instant::now(),
             sleep_job: None,
             sleep_next: Instant::now(),
+            sleep_manual: None,
             llm_tool: RefCell::new(None),
             text_window: None,
             text_window_close_at: None,
@@ -689,6 +731,8 @@ impl Core {
                 Ok(CoreMsg::EmergencyStop) => self.emergency_stop(Stop::Hotkey),
                 Ok(CoreMsg::ForgetPermissions) => self.forget_permissions("трей"),
                 Ok(CoreMsg::WindowCommands) => self.send_window_commands(),
+                Ok(CoreMsg::WindowMemory) => self.send_window_memory(None),
+                Ok(CoreMsg::MemoryEdit { action, id }) => self.memory_edit(&action, id),
                 Ok(CoreMsg::CommandsChanged) => {
                     self.reload_commands("редактор команд");
                     self.send_window_commands();
@@ -880,6 +924,7 @@ impl Core {
         self.apply(Event::WakeWord);
         if answering {
             self.last_activity = Instant::now();
+            self.refresh_canon();
             self.after_wake = true;
             self.wake_utterance = None;
             // Пока человек договаривает команду, голос успеет загрузиться —
@@ -2886,25 +2931,32 @@ impl Core {
         if !quiet || now.duration_since(self.last_activity) < idle {
             return;
         }
+        match self.start_sleep(false) {
+            Ok(true) => {}
+            // Новое появится только после разговора — он сбросит тишину.
+            Ok(false) => self.sleep_next = now + SLEEP_NOTHING_PAUSE,
+            Err(why) => {
+                tracing::warn!(error = %why, "«сон» не начат");
+                self.sleep_next = now + SLEEP_RETRY;
+            }
+        }
+    }
+
+    /// Запустить разбор следующей части журнала в своём потоке.
+    /// `Ok(false)` — разбирать нечего. `include_today` — и сегодняшний день
+    /// («Разобрать сейчас»).
+    fn start_sleep(&mut self, include_today: bool) -> Result<bool, String> {
+        let config = &self.config.memory;
         let log = DayLog::open(&self.data_dir, config.encrypt);
         let task = SleepState::load(&self.data_dir)
-            .and_then(|state| dream_sleep::next_task(&log, &state, local_now().date(), false));
-        let task = match task {
-            Ok(Some(task)) => task,
-            Ok(None) => {
-                // Новое появится только после разговора — он сбросит тишину.
-                self.sleep_next = now + SLEEP_NOTHING_PAUSE;
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(error = %jarvis_core::error_chain(&e), "«сон»: журнал не прочитан");
-                self.sleep_next = now + SLEEP_RETRY;
-                return;
-            }
+            .and_then(|state| {
+                dream_sleep::next_task(&log, &state, local_now().date(), include_today)
+            })
+            .map_err(|e| format!("журнал не прочитан: {}", jarvis_core::error_chain(&e)))?;
+        let Some(task) = task else {
+            return Ok(false);
         };
-        let Some(memory) = self.memory.as_ref() else {
-            return;
-        };
+        let memory = self.memory.as_ref().ok_or("память выключена")?;
         let message = dream_sleep::task_message(&task, memory);
         tracing::info!(
             day = %task.day,
@@ -2917,7 +2969,7 @@ impl Core {
         let flag = Arc::clone(&cancel);
         let events = self.events.clone();
         let full_config = self.config.clone();
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("jarvis-sleep".into())
             .spawn(move || {
                 let result = dream_sleep::sleep_model(&full_config)
@@ -2925,14 +2977,10 @@ impl Core {
                     .and_then(|model| dream_sleep::dream(model.as_ref(), &message, &flag))
                     .map_err(|e| jarvis_core::error_chain(&e));
                 let _ = events.send(CoreMsg::Sleep(result));
-            });
-        match spawned {
-            Ok(_) => self.sleep_job = Some((task, cancel)),
-            Err(e) => {
-                tracing::error!(error = %e, "«сон»: поток не запустился");
-                self.sleep_next = now + SLEEP_RETRY;
-            }
-        }
+            })
+            .map_err(|e| format!("поток не запустился: {e}"))?;
+        self.sleep_job = Some((task, cancel));
+        Ok(true)
     }
 
     fn on_sleep(&mut self, result: Result<(Dream, jarvis_llm::AssistantTurn), String>) {
@@ -2945,6 +2993,7 @@ impl Core {
             Err(why) => {
                 tracing::warn!(error = %why, "«сон» не удался — попробую позже");
                 self.sleep_next = now + SLEEP_RETRY;
+                self.finish_manual_sleep(Some(format!("Не удалось: {why}")));
                 return;
             }
         };
@@ -2986,11 +3035,169 @@ impl Core {
                 // Есть ещё дни — следующий сразу (тишина та же).
                 self.sleep_next = now;
                 self.send_memory_block();
+                if let Some(manual) = self.sleep_manual.as_mut() {
+                    manual.add(&done.stats);
+                    self.continue_manual_sleep();
+                }
             }
             Err(e) => {
-                tracing::error!(error = %jarvis_core::error_chain(&e), "«сон»: память не записана");
+                let why = jarvis_core::error_chain(&e);
+                tracing::error!(error = %why, "«сон»: память не записана");
                 self.sleep_next = now + SLEEP_RETRY;
+                self.finish_manual_sleep(Some(format!("Память не записана: {why}")));
             }
+        }
+    }
+
+    /// «Разобрать сейчас»: следующая часть журнала или итог окну.
+    fn continue_manual_sleep(&mut self) {
+        let rounds = self.sleep_manual.as_ref().map_or(0, |m| m.rounds);
+        if rounds >= MANUAL_SLEEP_ROUNDS {
+            self.finish_manual_sleep(Some(
+                "Разобрана часть журнала — остальное разберётся позже".into(),
+            ));
+            return;
+        }
+        match self.start_sleep(true) {
+            Ok(true) => self.send_window_memory(None),
+            Ok(false) => self.finish_manual_sleep(None),
+            Err(why) => self.finish_manual_sleep(Some(format!("Не удалось: {why}"))),
+        }
+    }
+
+    /// Итог «Разобрать сейчас» — окну (`note` — особый итог вместо счёта).
+    fn finish_manual_sleep(&mut self, note: Option<String>) {
+        let Some(manual) = self.sleep_manual.take() else {
+            return;
+        };
+        let note = note.unwrap_or_else(|| manual.summary());
+        tracing::info!(%note, "«сон» из окна закончен");
+        self.send_window_memory(Some(note));
+    }
+
+    // ---------- раздел «Память» в окне ----------
+
+    fn send_window_memory(&self, note: Option<String>) {
+        let config = &self.config;
+        let off_reason = match (&self.memory, config.llm.enabled, config.memory.enabled) {
+            (Some(_), _, _) => None,
+            (None, false, _) => Some("нейросеть выключена — память работает только с ней".into()),
+            (None, _, false) => Some("память выключена ([memory] enabled = false)".into()),
+            (None, true, true) => Some("файл памяти не открылся — подробности в логе".into()),
+        };
+        let pending_days = self.memory.as_ref().and_then(|_| {
+            let log = DayLog::open(&self.data_dir, config.memory.encrypt);
+            SleepState::load(&self.data_dir)
+                .and_then(|state| dream_sleep::pending_days(&log, &state))
+                .inspect_err(|e| {
+                    tracing::warn!(error = %jarvis_core::error_chain(e), "окно: журнал не прочитан")
+                })
+                .ok()
+        });
+        let view = crate::main_window::MemoryView {
+            memory: self.memory.as_ref(),
+            off_reason,
+            pending_days,
+            sleeping: self.sleep_job.is_some(),
+            can_sleep: config.memory.sleep && self.brain.is_some(),
+            note,
+        };
+        self.send_ui(UiMsg::Page(crate::main_window::memory_json(&view)));
+    }
+
+    /// Кнопка раздела «Память». Удаление уже подтверждено на странице
+    /// (вторым нажатием); перед ним — копия файла фактов.
+    fn memory_edit(&mut self, action: &str, id: Option<u32>) {
+        let note = match self.memory_edit_inner(action, id) {
+            Ok(note) => note,
+            Err(why) => Some(format!("Не удалось: {why}")),
+        };
+        self.send_window_memory(note);
+    }
+
+    fn memory_edit_inner(
+        &mut self,
+        action: &str,
+        id: Option<u32>,
+    ) -> Result<Option<String>, String> {
+        if action == "sleep_now" {
+            return self.manual_sleep();
+        }
+        let memory = self.memory.as_mut().ok_or("память выключена")?;
+        let error = |e: jarvis_app::memory::MemoryError| jarvis_core::error_chain(&e);
+        let note = match (action, id) {
+            ("confirm", Some(id)) => {
+                memory
+                    .confirm(id, local_now())
+                    .map_err(error)?
+                    .map_err(|why| why.reason())?;
+                tracing::info!(id, "окно: факт подтверждён");
+                "Подтверждено"
+            }
+            ("forget", Some(id)) => {
+                memory
+                    .forget(&[id])
+                    .map_err(error)?
+                    .map_err(|why| why.reason())?;
+                tracing::info!(id, "окно: факт забыт");
+                "Забыто (копия — в data\\backups)"
+            }
+            ("forget_all", _) => {
+                let n = memory.forget_all().map_err(error)?;
+                tracing::info!(forgotten = n, "окно: вся память забыта");
+                "Память очищена (копия — в data\\backups)"
+            }
+            ("canon", _) => {
+                let path = memory.ensure_canon_file().map_err(error)?;
+                std::process::Command::new("notepad.exe")
+                    .arg(&path)
+                    .spawn()
+                    .map_err(|e| format!("Блокнот не открылся: {e}"))?;
+                tracing::info!(path = %path.display(), "окно: канон открыт");
+                "Канон открыт в Блокноте — сохраните (Ctrl+S), и Джарвис учтёт его со следующего разговора"
+            }
+            _ => {
+                tracing::warn!(%action, ?id, "окно: непонятное действие с памятью");
+                return Ok(None);
+            }
+        };
+        self.send_memory_block();
+        Ok(Some(note.to_owned()))
+    }
+
+    /// «Разобрать сейчас»: весь журнал, с сегодняшним днём, по частям.
+    fn manual_sleep(&mut self) -> Result<Option<String>, String> {
+        if self.memory.is_none() || self.brain.is_none() {
+            return Err("нужны нейросеть и память".into());
+        }
+        if !self.config.memory.sleep {
+            return Err("«сон» выключен ([memory] sleep = false)".into());
+        }
+        if self.sleep_job.is_some() {
+            if self.sleep_manual.is_none() {
+                self.sleep_manual = Some(ManualSleep::default());
+            }
+            return Ok(Some("Уже разбираю — итог появится здесь".into()));
+        }
+        self.sleep_manual = Some(ManualSleep::default());
+        match self.start_sleep(true) {
+            Ok(true) => Ok(Some("Разбираю журнал…".into())),
+            Ok(false) => {
+                self.sleep_manual = None;
+                Ok(Some("Разбирать нечего: весь журнал уже разобран".into()))
+            }
+            Err(why) => {
+                self.sleep_manual = None;
+                Err(why)
+            }
+        }
+    }
+
+    /// Канон изменили руками — новый текст со следующего разговора.
+    fn refresh_canon(&mut self) {
+        if self.memory.as_mut().is_some_and(Memory::reload_canon) {
+            tracing::info!("канон изменён — учту со следующего разговора");
+            self.send_memory_block();
         }
     }
 

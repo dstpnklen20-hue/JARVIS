@@ -289,6 +289,24 @@
   .j-head span { color: var(--muted); font-size: 12px; white-space: nowrap; }
   .j-meta { color: var(--muted); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
 
+  /* долгая память (вид внутри «Настроек») */
+  .memview { display: none; }
+  #settings.memory .memview { display: block; }
+  #settings.memory > .group, #settings.memory > .savebar { display: none; }
+  .mem-sum { color: var(--muted); font-size: 13px; margin: -4px 0 10px; }
+  .mem-tools { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .mem-tools .btn:disabled { opacity: .5; cursor: default; }
+  .m-item { display: flex; gap: 8px; align-items: start; padding: 8px 10px; margin-bottom: 6px;
+            background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+            border-left: 3px solid var(--c); }
+  .m-item.unconfirmed { border-left-color: #f0a030; }
+  .m-body { flex: 1; min-width: 0; }
+  .m-text { overflow-wrap: anywhere; user-select: text; }
+  .m-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .m-item .btn.small { padding: 3px 8px; }
+  .d-item { margin-bottom: 8px; }
+  .d-item b { color: var(--muted); font-size: 12px; font-weight: 600; margin-right: 6px; }
+
   /* редактор команды */
   .editor { display: none; }
   #commands.editing .editor { display: block; }
@@ -648,6 +666,10 @@
           <label>Сообщать активное окно<small>заголовок уходит на сервер вместе с вопросом</small></label>
           <span class="switch"><input type="checkbox" id="set-share-window"><i></i></span>
         </div>
+        <div class="row">
+          <label>Долгая память<small id="mem-row">—</small></label>
+          <button class="btn" id="mem-open">Открыть</button>
+        </div>
       </div>
       <div class="group">
         <h3>Система</h3>
@@ -670,6 +692,31 @@
         <div class="row">
           <label>Режим отладки<small>команды распознаются и пишутся в журнал, но не выполняются</small></label>
           <span class="switch"><input type="checkbox" id="set-dry-run"><i></i></span>
+        </div>
+      </div>
+      <div class="memview" id="memview">
+        <div class="toolbar">
+          <h2 class="j-title">Долгая память</h2>
+          <button class="btn ghost" id="mem-back">Назад</button>
+        </div>
+        <div class="mem-sum" id="mem-sum"></div>
+        <div class="mem-tools">
+          <button class="btn small" id="mem-sleep" title="Разобрать разговоры, включая сегодняшние">Разобрать сейчас</button>
+          <button class="btn small ghost" id="mem-canon" title="Ваши сведения, которые Джарвис знает всегда">Канон</button>
+          <button class="btn small danger" id="mem-forget-all">Забыть всё</button>
+        </div>
+        <div class="toolnote" id="mem-note"></div>
+        <div class="group">
+          <h3>Факты</h3>
+          <div id="mem-facts"></div>
+        </div>
+        <div class="group">
+          <h3>Канон</h3>
+          <div class="m-meta" id="mem-canon-info"></div>
+        </div>
+        <div class="group">
+          <h3>Дневник</h3>
+          <div id="mem-diary"></div>
         </div>
       </div>
       <div class="savebar">
@@ -743,6 +790,8 @@ function showTab(name) {
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   // Свежий список — разрешения могли смениться голосом.
   if (name === "commands") send({ type: "commands" });
+  // Сводка памяти в строке настроек.
+  if (name === "settings") send({ type: "memory" });
 }
 document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -773,6 +822,7 @@ const jarvis = {
     if (data.picked) $("ed-path").value = data.picked;
     if ("task" in data) renderTask(data.task);
     if (data.timers) renderTimers(data.timers);
+    if (data.memory) renderMemory(data.memory);
   },
 };
 window.jarvis = jarvis;
@@ -1082,6 +1132,90 @@ $("cmd-journal").addEventListener("click", () => {
 });
 $("journal-back").addEventListener("click", () => $("commands").classList.remove("journaling"));
 
+// ---------- долгая память ----------
+// Опасная кнопка: первое нажатие спрашивает, второе (за 4 с) — выполняет.
+function twoStep(btn, ask, action) {
+  const label = btn.textContent, danger = btn.classList.contains("danger");
+  btn.addEventListener("click", () => {
+    if (btn.dataset.armed) { delete btn.dataset.armed; action(); return; }
+    btn.dataset.armed = "1";
+    btn.textContent = ask;
+    btn.classList.add("danger");
+    setTimeout(() => {
+      delete btn.dataset.armed;
+      btn.textContent = label;
+      btn.classList.toggle("danger", danger);
+    }, 4000);
+  });
+}
+function memoryEdit(action, id) { send({ type: "memory_edit", action, id }); }
+function renderMemory(m) {
+  $("mem-row").textContent = m.summary;
+  if ("note" in m) $("mem-note").textContent = m.note || "";
+  const on = !!m.enabled;
+  $("mem-forget-all").disabled = !on || !m.count;
+  $("mem-canon").disabled = !on;
+  $("mem-sleep").disabled = !on || !m.can_sleep || m.sleeping;
+  $("mem-sleep").textContent = m.sleeping ? "Разбираю…" : "Разобрать сейчас";
+  $("mem-sleep").title = m.can_sleep ? "Разобрать разговоры, включая сегодняшние"
+                                     : "Нужны нейросеть и «сон» ([memory] sleep)";
+  if (!on) {
+    $("mem-sum").textContent = m.summary;
+    $("mem-facts").replaceChildren(el("div", "empty", "Памяти нет"));
+    $("mem-diary").replaceChildren();
+    $("mem-canon-info").textContent = "";
+    return;
+  }
+  let sum = `${m.summary} (потолок ${m.max})`;
+  if (m.pending_days) sum += ` · ждут разбора дней: ${m.pending_days}`;
+  $("mem-sum").textContent = sum;
+
+  const facts = $("mem-facts");
+  facts.replaceChildren();
+  for (const f of m.facts) {
+    const box = el("div", "m-item" + (f.confirmed ? "" : " unconfirmed"));
+    const body = el("div", "m-body");
+    body.appendChild(el("div", "m-text", f.text));
+    const meta = [`f${f.id}`, f.source, f.when];
+    if (f.important) meta.push("важное");
+    if (!f.confirmed) meta.push("не подтверждено");
+    body.appendChild(el("div", "m-meta", meta.join(" · ")));
+    box.appendChild(body);
+    if (!f.confirmed) {
+      const ok = el("button", "btn small", "✓");
+      ok.title = "Подтвердить: это правда";
+      ok.addEventListener("click", () => memoryEdit("confirm", f.id));
+      box.appendChild(ok);
+    }
+    const del = el("button", "btn small ghost", "×");
+    del.title = "Забыть";
+    twoStep(del, "Забыть?", () => memoryEdit("forget", f.id));
+    box.appendChild(del);
+    facts.appendChild(box);
+  }
+  if (!m.facts.length) facts.appendChild(el("div", "empty", "Пока пусто: «Джарвис, запомни, что…»"));
+
+  $("mem-canon-info").textContent = m.canon;
+  const diary = $("mem-diary");
+  diary.replaceChildren();
+  for (const d of m.diary) {
+    const item = el("div", "d-item");
+    item.appendChild(el("b", null, d.date));
+    item.appendChild(document.createTextNode(d.text));
+    diary.appendChild(item);
+  }
+  if (!m.diary.length) diary.appendChild(el("div", "m-meta", "Пишется «сном» после разбора разговоров"));
+}
+$("mem-open").addEventListener("click", () => {
+  $("settings").classList.add("memory");
+  $("settings").scrollTop = 0;
+  send({ type: "memory" });
+});
+$("mem-back").addEventListener("click", () => $("settings").classList.remove("memory"));
+$("mem-sleep").addEventListener("click", () => memoryEdit("sleep_now"));
+$("mem-canon").addEventListener("click", () => memoryEdit("canon"));
+twoStep($("mem-forget-all"), "Точно забыть всё?", () => memoryEdit("forget_all"));
+
 // ---------- настройки ----------
 function options(select, items, value) {
   select.replaceChildren(...items.map((it) => {
@@ -1204,6 +1338,24 @@ if (native) {
       { when: "13.10 23:11", heard: "нейросеть: открой ютуб", command: "open_youtube", permission: "разрешено раньше", result: "выполнено", ok: true },
       { when: "13.10 23:11", heard: "нейросеть: тише", command: "media_volume_down", permission: "разрешили всегда (голосом)", result: "выполнено", ok: true },
     ]);
+  }
+  if (query.get("memory")) {
+    showTab("settings");
+    $("settings").classList.add("memory");
+    jarvis.update({ memory: {
+      enabled: true, summary: "3 факта · не подтверждено 1", count: 3, max: 300, unconfirmed: 1,
+      pending_days: 1, sleeping: false, can_sleep: true, note: "",
+      canon: "214 знаков",
+      facts: [
+        { id: 7, text: "Любит крепкий чай без сахара", confirmed: false, important: false, source: "«сон»", when: "10.12 03:12" },
+        { id: 5, text: "Экзамен по сопромату — 25 декабря в 9:00, ауд. 214", confirmed: true, important: true, source: "голосом", when: "09.12 21:05" },
+        { id: 2, text: "Пары по сопромату — по средам в 10:00", confirmed: true, important: false, source: "голосом", when: "08.12 19:40" },
+      ],
+      diary: [
+        { date: "09.12", text: "Обсуждали подготовку к экзамену по сопромату; пользователь просил напомнить про расписание." },
+        { date: "08.12", text: "Короткий день: погода и таймер на чай." },
+      ],
+    } });
   }
   if (query.get("timers")) {
     jarvis.update({ timers: [{ id: 1, label: "5 мин", left_ms: 287000 }, { id: 2, label: "1 ч 30 мин", left_ms: 5300000 }] });

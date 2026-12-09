@@ -169,7 +169,7 @@ fn number_words_masc(n: u64) -> String {
     }
 }
 
-fn plural(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+pub fn plural(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
     match (n % 10, n % 100) {
         (_, 11..=14) => many,
         (1, _) => one,

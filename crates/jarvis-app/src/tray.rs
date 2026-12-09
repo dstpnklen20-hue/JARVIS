@@ -81,6 +81,8 @@ pub enum UiMsg {
     Timers(Vec<jarvis_app::timer::Timer>),
     /// Расход на нейросеть за сегодня («сегодня $0.034»); `None` — ответов не было.
     LlmSpend(Option<String>),
+    /// Данные для страницы окна как есть (раздел «Память»).
+    Page(serde_json::Value),
 }
 
 /// Действие пользователя в меню.
