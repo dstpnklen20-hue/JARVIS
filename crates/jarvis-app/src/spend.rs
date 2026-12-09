@@ -169,7 +169,7 @@ fn today_from(reader: impl BufRead, day: Date) -> Spend {
     spend
 }
 
-fn day_prefix(day: Date) -> String {
+pub(crate) fn day_prefix(day: Date) -> String {
     format!(
         "{:04}-{:02}-{:02}",
         day.year(),
@@ -178,7 +178,7 @@ fn day_prefix(day: Date) -> String {
     )
 }
 
-fn stamp(t: OffsetDateTime) -> String {
+pub(crate) fn stamp(t: OffsetDateTime) -> String {
     let (h, m, _) = t.offset().as_hms();
     let sign = if h < 0 || m < 0 { '-' } else { '+' };
     format!(

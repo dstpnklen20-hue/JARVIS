@@ -16,6 +16,7 @@ mod mic;
 mod paths;
 mod power;
 mod process;
+mod protect;
 mod stop;
 mod system;
 mod toast;
@@ -42,6 +43,7 @@ pub use mic::{MicFailed, MicSink, RawMic};
 pub use paths::short_path;
 pub use power::{Power, power, set_volume};
 pub use process::{RunEnd, run_and_wait, spawn_detached};
+pub use protect::{protect, unprotect};
 pub use stop::{
     StopSignal, create_show_signal, create_stop_signal, send_show_signal, send_stop_signal,
 };

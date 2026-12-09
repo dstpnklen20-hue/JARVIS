@@ -57,6 +57,10 @@ pub use windows::{
 #[cfg(windows)]
 pub use windows::{LineWait, PipedChild, spawn_in_console, spawn_piped};
 
+/// Шифрование ключом учётной записи Windows (DPAPI) — файлы памяти.
+#[cfg(windows)]
+pub use windows::{protect, unprotect};
+
 /// Уведомления Windows (в углу экрана и в центре уведомлений).
 #[cfg(windows)]
 pub use windows::{Toast, ToastApp, show_toast};

@@ -67,6 +67,9 @@ pub const EXACT_SCORE: f32 = 0.99;
 /// пакет команд не может подменить встроенную команду.
 pub const BUILTIN_STOP: &str = "builtin:stop";
 pub const BUILTIN_FORGET_PERMISSIONS: &str = "builtin:forget_permissions";
+/// «Забудь …» из долгой памяти по просьбе нейросети — с подтверждением.
+/// Фразы у неё нет: просьбу разбирает нейросеть (инструмент `memory`).
+pub const BUILTIN_MEMORY_FORGET: &str = "builtin:memory_forget";
 pub const BUILTIN_RELOAD_COMMANDS: &str = "builtin:reload_commands";
 pub const BUILTIN_DIALOG_ON: &str = "builtin:dialog_on";
 pub const BUILTIN_DIALOG_OFF: &str = "builtin:dialog_off";

@@ -2,6 +2,8 @@
 //! тот же «мозг», нарезка на предложения и очередь озвучки, что у демона,
 //! без микрофона. Печатает ответ по мере прихода и замеры задержек.
 //! Команды, которые попросит нейросеть, только называются — не выполняются.
+//! Долгая память только читается: факты уходят в подсказку, просьбы
+//! «запомни / забудь» называются, но не выполняются; журнал дня не пишется.
 //!
 //! Для проверки без настоящего сервера адрес API можно подменить переменной
 //! окружения `JARVIS_LLM_URL` (локальный поддельный сервер в тестах).
@@ -13,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use jarvis_app::answer::SpeechQueue;
-use jarvis_app::brain::{Brain, BrainEvent, ModelFactory, tool_commands};
+use jarvis_app::brain::{Brain, BrainEvent, BrainOptions, ModelFactory, tool_commands};
+use jarvis_app::memory::{DayLog, Memory};
 use jarvis_audio::pack::VoicePack;
 use jarvis_audio::player::Player;
 use jarvis_audio::tts::{PiperTts, SynthParams, TextToSpeech};
@@ -21,6 +24,7 @@ use jarvis_core::Config;
 use jarvis_core::commands::Registry;
 use jarvis_core::config::resolve;
 use jarvis_llm::claude::{ClaudeClient, ClaudeSettings, messages_url};
+use jarvis_llm::tools::MemoryOp;
 use jarvis_llm::{LanguageModel, LlmError};
 
 pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
@@ -57,19 +61,42 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
         .context("звуковой пакет не загружен")?;
     let mut player = Player::new(&pack, config.voice.volume).context("вывод звука не открылся")?;
 
+    let data_dir = crate::hearing::data_dir(root, config);
+    let memory = config
+        .memory
+        .enabled
+        .then(|| {
+            Memory::open(&data_dir, config.memory.encrypt, config.memory.max_facts)
+                .inspect_err(|e| {
+                    eprintln!(
+                        "Долгая память не открылась: {}",
+                        jarvis_core::error_chain(e)
+                    )
+                })
+                .ok()
+        })
+        .flatten();
     let (tx, rx) = mpsc::channel();
     let brain = Brain::spawn(
         factory,
         tool_commands(&registry),
-        Duration::from_secs(60),
-        Some(jarvis_app::spend::Ledger::open(
-            &crate::hearing::data_dir(root, config),
-            jarvis_app::brain::local_now(),
-        )),
+        BrainOptions {
+            conversation: Duration::from_secs(60),
+            ledger: Some(jarvis_app::spend::Ledger::open(
+                &data_dir,
+                jarvis_app::brain::local_now(),
+            )),
+            day_log: DayLog::disabled(),
+            memory_tool: memory.is_some(),
+        },
         Box::new(move |e| {
             let _ = tx.send(e);
         }),
     )?;
+    if let Some(memory) = &memory {
+        println!("Фактов в долгой памяти: {}", memory.facts().len());
+        brain.set_memory(memory.prompt_block());
+    }
     println!("Вопрос: {question}");
     print!("Ответ: ");
     let _ = std::io::stdout().flush();
@@ -108,7 +135,17 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
                     }
                 }
             }
-            Ok(BrainEvent::Done { commands, .. }) => {
+            Ok(BrainEvent::Done {
+                commands, memory, ..
+            }) => {
+                for m in memory {
+                    let what = match m.op {
+                        MemoryOp::Remember { text, .. } => format!("запомнить «{text}»"),
+                        MemoryOp::Forget { ids } => format!("забыть {ids:?}"),
+                        MemoryOp::ForgetAll => "забыть всё".to_owned(),
+                    };
+                    print!("\n[нейросеть просит {what} — в режиме --ask не выполняется]");
+                }
                 for c in commands {
                     print!(
                         "\n[нейросеть просит команду {}{} — в режиме --ask не выполняется]",

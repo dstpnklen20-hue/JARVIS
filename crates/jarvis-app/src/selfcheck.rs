@@ -35,6 +35,8 @@ pub enum Issue {
     Voice(String),
     /// Нейросеть включена, а ключ API не сохранён (или не читается).
     NoLlmKey,
+    /// Файл долгой памяти не читается (работаем без памяти): причина.
+    Memory(String),
 }
 
 /// Как говорить об итоге (`general.startup_report`).
@@ -192,6 +194,7 @@ impl Report {
                 Issue::NoLlmKey => lines.push(
                     "Нейросеть включена, но ключ API не сохранён: jarvis --set-api-key".into(),
                 ),
+                Issue::Memory(why) => lines.push(format!("Долгая память выключена: {why}")),
             }
         }
         lines.append(&mut command_lines);
@@ -232,6 +235,7 @@ fn spoken(issue: &Issue) -> String {
         Issue::Mic(_) => "микрофон не открылся".into(),
         Issue::Voice(_) => "голос синтеза не загрузился".into(),
         Issue::NoLlmKey => "у нейросети нет ключа".into(),
+        Issue::Memory(_) => "долгая память не открылась".into(),
     }
 }
 

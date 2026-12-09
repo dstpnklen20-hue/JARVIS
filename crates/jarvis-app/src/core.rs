@@ -15,17 +15,20 @@ use jarvis_actions::{
     ActionError, CancelToken, ClaudeTarget, NoteTarget, Outcome, Question, Sound, System,
 };
 use jarvis_app::answer::{SpeechQueue, thinking_cue_due};
-use jarvis_app::brain::{Brain, BrainEvent, Failure, ModelFactory, slot_values, tool_commands};
+use jarvis_app::brain::{
+    Brain, BrainEvent, BrainOptions, Failure, ModelFactory, local_now, slot_values, tool_commands,
+};
 use jarvis_app::claude_task::{
     self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
 };
+use jarvis_app::memory::{DayLog, Memory};
 use jarvis_app::notify;
 use jarvis_app::resolver::{
     BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
-    BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_RELOAD_COMMANDS,
-    BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS,
-    CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases,
-    is_builtin, is_dialog_pair, spoken_phrase,
+    BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_MEMORY_FORGET,
+    BUILTIN_RELOAD_COMMANDS, BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET,
+    BUILTIN_TIMER_STATUS, CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT,
+    hotword_phrases, is_builtin, is_dialog_pair, spoken_phrase,
 };
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::speech::{self, Speech, SpeechEvent};
@@ -48,7 +51,7 @@ use jarvis_core::slots::SlotValues;
 use jarvis_core::state::{Effect, Event, Reply, State, Timings, transition};
 use jarvis_llm::claude::{ClaudeClient, ClaudeSettings, messages_url};
 use jarvis_llm::conversation::ToolOutcome;
-use jarvis_llm::tools::CommandRequest;
+use jarvis_llm::tools::{CommandRequest, MemoryOp, MemoryRequest};
 use jarvis_llm::{LanguageModel, LlmError};
 use jarvis_nlu::answers::{PermissionReply, parse_reply};
 use jarvis_nlu::{CommandMatcher, CommandPhrases, MatchResult, Thresholds};
@@ -233,6 +236,7 @@ struct AnswerTurn {
     done: bool,
     failure: Option<Failure>,
     commands: Vec<CommandRequest>,
+    memory: Vec<MemoryRequest>,
 }
 
 /// Откуда аварийная остановка.
@@ -474,6 +478,12 @@ pub struct Core {
     wake_utterance: Option<u64>,
     /// Команды, которые попросила нейросеть, — по одной.
     llm_commands: VecDeque<CommandRequest>,
+    /// Долгая память (`memory.enabled` и нейросеть включена, файл читается).
+    memory: Option<Memory>,
+    /// «Забудь» от нейросети, ждущие подтверждения, — по одному.
+    memory_forget: VecDeque<MemoryRequest>,
+    /// «Забудь», о котором сейчас спрашиваем.
+    memory_pending: Option<MemoryRequest>,
     /// Номер вызова команды нейросети, которая сейчас выполняется: её итог
     /// (из журнала) уходит нейросети.
     llm_tool: RefCell<Option<String>>,
@@ -540,12 +550,38 @@ impl Core {
             .inspect_err(|e| tracing::error!(error = %e, "не удалось запустить поток синтеза"))
             .ok()
         });
+        let memory = (p.config.llm.enabled && p.config.memory.enabled)
+            .then(|| {
+                let m = &p.config.memory;
+                Memory::open(&p.data_dir, m.encrypt, m.max_facts)
+                    .inspect(|memory| {
+                        tracing::info!(facts = memory.facts().len(), "долгая память открыта")
+                    })
+                    .map_err(|e| {
+                        let why = jarvis_core::error_chain(&e);
+                        tracing::error!(error = %why, "долгая память не открылась — работаю без неё");
+                        startup.add(Issue::Memory(why));
+                    })
+                    .ok()
+            })
+            .flatten();
         let brain = p
             .config
             .llm
             .enabled
-            .then(|| spawn_brain(&p.config, &p.registry, &p.data_dir, events.clone()))
+            .then(|| {
+                spawn_brain(
+                    &p.config,
+                    &p.registry,
+                    &p.data_dir,
+                    memory.is_some(),
+                    events.clone(),
+                )
+            })
             .flatten();
+        if let (Some(brain), Some(memory)) = (&brain, &memory) {
+            brain.set_memory(memory.prompt_block());
+        }
         let nlu = &p.config.nlu;
         Ok(Self {
             state: State::Idle,
@@ -605,6 +641,9 @@ impl Core {
             last_utterance: None,
             wake_utterance: None,
             llm_commands: VecDeque::new(),
+            memory,
+            memory_forget: VecDeque::new(),
+            memory_pending: None,
             llm_tool: RefCell::new(None),
             text_window: None,
             text_window_close_at: None,
@@ -1102,6 +1141,11 @@ impl Core {
             });
             return;
         }
+        if id == BUILTIN_MEMORY_FORGET {
+            // Сюда не попадает: вопрос задаёт `next_memory_forget`.
+            tracing::warn!("«забыть из памяти» без просьбы нейросети — пропускаю");
+            return;
+        }
         if id == BUILTIN_FORGET_PERMISSIONS {
             // Встроенная, но необратимая — с подтверждением (раздел 2.2).
             self.pending = Some(Pending {
@@ -1218,7 +1262,17 @@ impl Core {
             .as_ref()
             .map(|p| p.heard.slots.clone())
             .unwrap_or_default();
-        let question = if id == BUILTIN_FORGET_PERMISSIONS {
+        let memory_question = if id == BUILTIN_MEMORY_FORGET {
+            match self.memory_forget_question() {
+                Some(question) => Some(question),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let question = if let Some((text, _)) = &memory_question {
+            text.clone()
+        } else if id == BUILTIN_FORGET_PERMISSIONS {
             speech::ask_forget_permissions_text()
         } else {
             match self.registry.get(id) {
@@ -1228,7 +1282,9 @@ impl Core {
         };
         // Без голоса синтеза звучит «ask» из звукового пакета (см. `apply`).
         self.speak(question, Purpose::Ask(generation));
-        let spec = if id == BUILTIN_FORGET_PERMISSIONS {
+        let spec = if let Some((_, spec)) = memory_question {
+            spec
+        } else if id == BUILTIN_FORGET_PERMISSIONS {
             DialogSpec {
                 title: "Джарвис — подтверждение".into(),
                 heading: "Забыть все разрешения?".into(),
@@ -1287,6 +1343,18 @@ impl Core {
             answered_by: None,
         });
 
+        if id == BUILTIN_MEMORY_FORGET {
+            self.executing = Some(Running {
+                id: id.to_owned(),
+                command: None,
+                started: Instant::now(),
+                deadline: ACTION_TIMEOUT,
+                approval,
+            });
+            let result = self.execute_memory_forget();
+            let _ = self.events.send(CoreMsg::ActionDone { generation, result });
+            return;
+        }
         if id == BUILTIN_FORGET_PERMISSIONS {
             self.executing = Some(Running {
                 id: id.to_owned(),
@@ -2405,6 +2473,7 @@ impl Core {
             done: false,
             failure: None,
             commands: Vec::new(),
+            memory: Vec::new(),
         });
         self.apply(Event::Question);
         // Ответ бывает длинным — «стоп» должен слышаться и пока Джарвис говорит.
@@ -2435,10 +2504,12 @@ impl Core {
             BrainEvent::Done {
                 generation,
                 commands,
+                memory,
             } if current(generation, &self.answer) => {
                 if let Some(answer) = self.answer.as_mut() {
                     answer.done = true;
                     answer.commands = commands;
+                    answer.memory = memory;
                 }
             }
             BrainEvent::Failed {
@@ -2588,6 +2659,183 @@ impl Core {
             self.llm_commands.extend(answer.commands);
         }
         self.apply(Event::ActionFinished { reply: None });
+        if answer.failure.is_none() {
+            self.apply_memory(answer.memory);
+        }
+    }
+
+    /// Просьбы нейросети к памяти: «запомни» — сразу, «забудь» — в очередь
+    /// на подтверждение.
+    fn apply_memory(&mut self, requests: Vec<MemoryRequest>) {
+        for request in requests {
+            let MemoryOp::Remember {
+                text,
+                importance,
+                replaces,
+            } = &request.op
+            else {
+                self.memory_forget.push_back(request);
+                continue;
+            };
+            let Some(memory) = self.memory.as_mut() else {
+                self.memory_outcome(&request.tool_use_id, Err("память выключена".into()));
+                continue;
+            };
+            let outcome = match memory.remember(text, *importance, *replaces, local_now()) {
+                Ok(Ok(done)) => {
+                    tracing::info!(id = done.id, updated = done.updated, "запомнено");
+                    Ok(format!(
+                        "{} как f{}.",
+                        if done.updated {
+                            "Обновлено"
+                        } else {
+                            "Запомнено"
+                        },
+                        done.id
+                    ))
+                }
+                Ok(Err(why)) => {
+                    tracing::info!(reason = %why.reason(), "не запомнено");
+                    if !self.speak(why.spoken().into(), Purpose::Notice) {
+                        self.play(Reply::Failed);
+                    }
+                    Err(why.reason())
+                }
+                Err(e) => {
+                    let why = jarvis_core::error_chain(&e);
+                    tracing::error!(error = %why, "память не записана");
+                    self.play(Reply::Failed);
+                    Err(why)
+                }
+            };
+            self.memory_outcome(&request.tool_use_id, outcome);
+            self.send_memory_block();
+        }
+    }
+
+    /// Итог действия с памятью — нейросети (придёт с её следующим вопросом).
+    fn memory_outcome(&self, tool_use_id: &str, outcome: Result<String, String>) {
+        if let Some(brain) = &self.brain {
+            brain.outcome(ToolOutcome {
+                tool_use_id: tool_use_id.to_owned(),
+                is_error: outcome.is_err(),
+                text: outcome.unwrap_or_else(|why| format!("Не выполнено: {why}.")),
+            });
+        }
+    }
+
+    fn send_memory_block(&self) {
+        if let (Some(brain), Some(memory)) = (&self.brain, &self.memory) {
+            brain.set_memory(memory.prompt_block());
+        }
+    }
+
+    /// Следующее «забудь» — вопрос-подтверждение. `true` — вопрос задан.
+    fn next_memory_forget(&mut self, now: Instant) -> bool {
+        let Some(request) = self.memory_forget.pop_front() else {
+            return false;
+        };
+        let checked = match (&request.op, self.memory.as_ref()) {
+            (_, None) => Err("память выключена".to_owned()),
+            (MemoryOp::Forget { ids }, Some(memory)) => {
+                memory.describe(ids).map(|_| ()).map_err(|why| why.reason())
+            }
+            (MemoryOp::ForgetAll, Some(memory)) if memory.facts().is_empty() => {
+                Err("память и так пуста".to_owned())
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = checked {
+            tracing::info!(%why, "«забудь» не к чему применить");
+            self.memory_outcome(&request.tool_use_id, Err(why));
+            return false;
+        }
+        tracing::info!(op = ?request.op, "спрашиваю, забыть ли");
+        *self.llm_tool.borrow_mut() = Some(request.tool_use_id.clone());
+        let heard = Heard {
+            text: "нейросеть: забыть из памяти".into(),
+            score: 1.0,
+            slots: SlotValues::new(),
+            at: now,
+        };
+        self.memory_pending = Some(request);
+        self.pending = Some(Pending {
+            id: BUILTIN_MEMORY_FORGET.to_owned(),
+            heard,
+            offer_always: false,
+        });
+        self.apply(Event::NeedPermission(BUILTIN_MEMORY_FORGET.to_owned()));
+        true
+    }
+
+    /// Вопрос и окно для «забудь».
+    fn memory_forget_question(&self) -> Option<(String, DialogSpec)> {
+        let request = self.memory_pending.as_ref()?;
+        let memory = self.memory.as_ref()?;
+        let (speech, heading, text) = match &request.op {
+            MemoryOp::Forget { ids } => {
+                let texts = memory.describe(ids).ok()?;
+                let speech = match texts.as_slice() {
+                    [one] => format!("Забыть, что {}?", lower_first(one)),
+                    _ => format!("Забыть {} записи из памяти?", texts.len()),
+                };
+                let list: Vec<String> = texts.iter().map(|t| format!("• {t}")).collect();
+                (speech, "Забыть из памяти?".to_owned(), list.join("\n"))
+            }
+            MemoryOp::ForgetAll => (
+                "Забыть всё, что я о вас помню?".to_owned(),
+                "Забыть всю память?".to_owned(),
+                format!(
+                    "Фактов в памяти: {}. Копия останется в data\\backups.",
+                    memory.facts().len()
+                ),
+            ),
+            MemoryOp::Remember { .. } => return None,
+        };
+        let spec = DialogSpec {
+            title: "Джарвис — подтверждение".into(),
+            heading,
+            text: format!("{text}\n\nОтветьте голосом («да» / «нет») или кнопкой."),
+            buttons: vec![
+                DialogButton {
+                    id: BUTTON_YES,
+                    label: "Да, забыть".into(),
+                },
+                DialogButton {
+                    id: BUTTON_NO,
+                    label: "Нет".into(),
+                },
+            ],
+            default_button: BUTTON_NO,
+        };
+        Some((speech, spec))
+    }
+
+    /// Забыть (подтверждено).
+    fn execute_memory_forget(&mut self) -> Result<Outcome, ActionError> {
+        let request = self
+            .memory_pending
+            .take()
+            .ok_or_else(|| ActionError::Invalid("нечего забывать".into()))?;
+        let memory = self
+            .memory
+            .as_mut()
+            .ok_or_else(|| ActionError::Invalid("память выключена".into()))?;
+        let result = match &request.op {
+            MemoryOp::Forget { ids } => memory.forget(ids).map(|r| r.map_err(|why| why.reason())),
+            MemoryOp::ForgetAll => memory.forget_all().map(Ok),
+            MemoryOp::Remember { .. } => Ok(Err("не «забудь»".to_owned())),
+        };
+        let outcome = match result {
+            Ok(Ok(n)) => {
+                tracing::info!(forgotten = n, "забыто из памяти");
+                Ok(Outcome::Done)
+            }
+            Ok(Err(why)) => Err(ActionError::Invalid(why)),
+            Err(e) => Err(ActionError::Invalid(jarvis_core::error_chain(&e))),
+        };
+        self.send_memory_block();
+        outcome
     }
 
     fn journal_answer(&self, answer: &AnswerTurn, error: Option<String>) {
@@ -2612,6 +2860,9 @@ impl Core {
             && self.pending.is_none()
             && self.state.accepts_commands();
         if !free {
+            return;
+        }
+        if self.next_memory_forget(now) {
             return;
         }
         let Some(request) = self.llm_commands.pop_front() else {
@@ -3165,6 +3416,7 @@ fn spawn_brain(
     config: &Config,
     registry: &Registry,
     data_dir: &Path,
+    memory: bool,
     events: Sender<CoreMsg>,
 ) -> Option<Brain> {
     let llm = &config.llm;
@@ -3182,19 +3434,46 @@ fn spawn_brain(
         let client = ClaudeClient::with_url(key, settings.clone(), url.clone())?;
         Ok(Box::new(client) as Box<dyn LanguageModel>)
     });
-    let memory = Duration::from_secs(u64::from(llm.memory_mins) * 60);
     tracing::info!(model = %llm.model, effort = %llm.effort, server = %llm.server, "нейросеть включена");
+    let options = BrainOptions {
+        conversation: Duration::from_secs(u64::from(llm.memory_mins) * 60),
+        ledger: Some(Ledger::open(data_dir, local_now())),
+        day_log: if memory {
+            DayLog::open(data_dir, config.memory.encrypt)
+        } else {
+            DayLog::disabled()
+        },
+        memory_tool: memory,
+    };
     Brain::spawn(
         factory,
         tool_commands(registry),
-        memory,
-        Some(Ledger::open(data_dir, jarvis_app::brain::local_now())),
+        options,
         Box::new(move |event| {
             let _ = events.send(CoreMsg::Brain(event));
         }),
     )
     .inspect_err(|e| tracing::error!(error = %e, "не удалось запустить поток нейросети"))
     .ok()
+}
+
+/// «Пары по средам» → «пары по средам» (для «Забыть, что …?»); слово
+/// заглавными («CS2», «МГУ») не трогается.
+fn lower_first(text: &str) -> String {
+    let first_word = text.split_whitespace().next().unwrap_or("");
+    if first_word.chars().filter(|c| c.is_alphabetic()).count() > 1
+        && first_word
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(char::is_uppercase)
+    {
+        return text.to_owned();
+    }
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// Текст окна-вопроса: что именно произойдёт (раздел 2.1 ТЗ) — с уже
@@ -3275,6 +3554,15 @@ mod tests {
     use super::*;
     use jarvis_core::commands::MediaOp;
     use std::path::PathBuf;
+
+    #[test]
+    fn forget_question_starts_lowercase_except_abbreviations() {
+        assert_eq!(lower_first("Пары по средам"), "пары по средам");
+        assert_eq!(lower_first("CS2 — любимая игра"), "CS2 — любимая игра");
+        assert_eq!(lower_first("МГУ — место учёбы"), "МГУ — место учёбы");
+        assert_eq!(lower_first("Я люблю чай"), "я люблю чай");
+        assert_eq!(lower_first(""), "");
+    }
 
     fn command(always_ask: bool, action: ActionSpec) -> Command {
         Command {

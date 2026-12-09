@@ -5,6 +5,11 @@
 //!
 //! Ключ API берётся из хранилища ОС при первом вопросе: сохранили ключ —
 //! он подхватится без перезапуска; сервер его не принял — ключ перечитается.
+//!
+//! Долгая память ([`crate::memory`]): блок фактов присылает ядро
+//! ([`Brain::set_memory`]), он входит в подсказку с начала следующего
+//! разговора; просьбы модели к памяти уходят ядру в `Done`; каждый обмен
+//! дописывается в журнал дня.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,11 +20,16 @@ use jarvis_core::commands::{Command, Registry};
 use jarvis_core::slots::{SlotSpec, SlotValues};
 use jarvis_llm::conversation::{Conversation, ToolOutcome};
 use jarvis_llm::sentences::SentenceSplitter;
-use jarvis_llm::tools::{CommandRequest, ToolCommand, parse_call, tool_definition};
-use jarvis_llm::{LanguageModel, LlmError, Request, persona};
+use jarvis_llm::tools::{
+    CommandRequest, MEMORY_TOOL, MemoryOp, MemoryRequest, ToolCommand, memory_tool_definition,
+    parse_call, parse_memory_call, tool_definition,
+};
+use jarvis_llm::{AssistantTurn, LanguageModel, LlmError, Request, ToolCall, persona};
+use serde_json::Value;
 
+use crate::memory::{DayLog, Exchange};
 use crate::resolver::spoken_phrase;
-use crate::spend::{AnswerCost, Ledger, Spend};
+use crate::spend::{AnswerCost, Ledger, Spend, stamp};
 
 /// Что пошло не так — от этого зависит, что сказать.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,10 +58,11 @@ pub enum BrainEvent {
         generation: u64,
         text: String,
     },
-    /// Ответ закончен; команды, которые попросила модель.
+    /// Ответ закончен; команды и действия с памятью, которые попросила модель.
     Done {
         generation: u64,
         commands: Vec<CommandRequest>,
+        memory: Vec<MemoryRequest>,
     },
     Failed {
         generation: u64,
@@ -77,6 +88,19 @@ enum BrainRequest {
     Outcome(ToolOutcome),
     Commands(Vec<ToolCommand>),
     Forget,
+    /// Блок долгой памяти для подсказки (с начала следующего разговора).
+    Memory(Option<String>),
+}
+
+/// Настройки потока, кроме модели и команд.
+pub struct BrainOptions {
+    /// Сколько помнить разговор после последнего ответа.
+    pub conversation: Duration,
+    pub ledger: Option<Ledger>,
+    /// Журнал разговоров по дням (`DayLog::disabled()` — не писать).
+    pub day_log: DayLog,
+    /// Давать модели инструмент памяти (`memory.enabled`).
+    pub memory_tool: bool,
 }
 
 /// Ручка потока. При удалении поток завершается.
@@ -89,8 +113,7 @@ impl Brain {
     pub fn spawn(
         factory: ModelFactory,
         commands: Vec<ToolCommand>,
-        memory: Duration,
-        ledger: Option<Ledger>,
+        options: BrainOptions,
         events: BrainSink,
     ) -> std::io::Result<Self> {
         let (requests, rx) = mpsc::channel();
@@ -98,7 +121,7 @@ impl Brain {
         let flag = Arc::clone(&cancel);
         std::thread::Builder::new()
             .name("jarvis-llm".into())
-            .spawn(move || worker(factory, commands, memory, ledger, events, rx, &flag))?;
+            .spawn(move || worker(factory, commands, options, events, rx, &flag))?;
         Ok(Self { requests, cancel })
     }
 
@@ -129,17 +152,99 @@ impl Brain {
     pub fn forget(&self) {
         let _ = self.requests.send(BrainRequest::Forget);
     }
+
+    /// Новый блок долгой памяти (`None` — фактов нет).
+    pub fn set_memory(&self, block: Option<String>) {
+        let _ = self.requests.send(BrainRequest::Memory(block));
+    }
+}
+
+fn tool_list(commands: &[ToolCommand], memory_tool: bool) -> Vec<Value> {
+    let mut tools = vec![tool_definition(commands)];
+    if memory_tool {
+        tools.push(memory_tool_definition());
+    }
+    tools
+}
+
+/// Подсказка разговора: характер и, если есть, долгая память.
+fn system_prompt(date: &str, memory: Option<&str>) -> String {
+    match memory {
+        Some(block) => format!("{}\n\n{block}", persona(date)),
+        None => persona(date),
+    }
+}
+
+/// Вызовы инструментов → команды, действия с памятью и отказы.
+fn sort_calls(
+    calls: &[ToolCall],
+    commands: &[ToolCommand],
+    memory_tool: bool,
+) -> (Vec<CommandRequest>, Vec<MemoryRequest>, Vec<ToolOutcome>) {
+    let mut requested = Vec::new();
+    let mut memory = Vec::new();
+    let mut rejected = Vec::new();
+    for call in calls {
+        let parsed = if memory_tool && call.name == MEMORY_TOOL {
+            parse_memory_call(call).map(|m| memory.push(m))
+        } else {
+            parse_call(call, commands).map(|c| requested.push(c))
+        };
+        if let Err(why) = parsed {
+            tracing::warn!(%why, tool = %call.name, "вызов инструмента отклонён");
+            rejected.push(ToolOutcome {
+                tool_use_id: call.id.clone(),
+                text: format!("Отклонено: {why}."),
+                is_error: true,
+            });
+        }
+    }
+    (requested, memory, rejected)
+}
+
+/// Запись для журнала дня.
+fn exchange(question: &str, turn: &AssistantTurn, memory: &[MemoryRequest]) -> Exchange {
+    let mut tools: Vec<String> = turn
+        .tool_calls
+        .iter()
+        .filter(|c| c.name != MEMORY_TOOL)
+        .map(|c| {
+            let command = c
+                .input
+                .as_ref()
+                .and_then(|i| i["command"].as_str())
+                .unwrap_or("?");
+            format!("{} {command}", c.name)
+        })
+        .collect();
+    tools.extend(memory.iter().map(|m| match &m.op {
+        MemoryOp::Remember { text, .. } => format!("memory remember «{text}»"),
+        MemoryOp::Forget { ids } => format!("memory forget {ids:?}"),
+        MemoryOp::ForgetAll => "memory forget_all".to_owned(),
+    }));
+    Exchange {
+        time: stamp(local_now()),
+        question: question.to_owned(),
+        answer: turn.text.clone(),
+        tools,
+    }
 }
 
 fn worker(
     factory: ModelFactory,
     mut commands: Vec<ToolCommand>,
-    memory: Duration,
-    mut ledger: Option<Ledger>,
+    options: BrainOptions,
     events: BrainSink,
     rx: Receiver<BrainRequest>,
     cancel: &AtomicBool,
 ) {
+    let BrainOptions {
+        conversation: memory,
+        mut ledger,
+        day_log,
+        memory_tool,
+    } = options;
+    let mut memory_block: Option<String> = None;
     if let Some(ledger) = ledger.as_mut() {
         events(BrainEvent::Spent {
             answer: None,
@@ -148,7 +253,7 @@ fn worker(
     }
     let mut model: Option<Box<dyn LanguageModel>> = None;
     let mut conversation = Conversation::new(memory);
-    let mut tools = vec![tool_definition(&commands)];
+    let mut tools = tool_list(&commands, memory_tool);
     // Подсказка фиксируется на весь разговор (дата — при его начале).
     let mut system = String::new();
     while let Ok(request) = rx.recv() {
@@ -156,10 +261,11 @@ fn worker(
             BrainRequest::Outcome(outcome) => conversation.record_outcome(outcome),
             BrainRequest::Commands(list) => {
                 commands = list;
-                tools = vec![tool_definition(&commands)];
+                tools = tool_list(&commands, memory_tool);
                 conversation.reset();
             }
             BrainRequest::Forget => conversation.reset(),
+            BrainRequest::Memory(block) => memory_block = block,
             BrainRequest::Ask {
                 generation,
                 question,
@@ -171,7 +277,7 @@ fn worker(
                     conversation.reset();
                 }
                 if conversation.is_new() {
-                    system = persona(&today());
+                    system = system_prompt(&today(), memory_block.as_deref());
                 }
                 if model.is_none() {
                     match factory() {
@@ -253,31 +359,20 @@ fn worker(
                                 text: rest,
                             });
                         }
-                        let mut requested = Vec::new();
-                        let mut rejected = Vec::new();
-                        for call in &turn.tool_calls {
-                            match parse_call(call, &commands) {
-                                Ok(request) => requested.push(request),
-                                Err(why) => {
-                                    tracing::warn!(%why, "вызов команды отклонён");
-                                    rejected.push(ToolOutcome {
-                                        tool_use_id: call.id.clone(),
-                                        text: format!("Отклонено: {why}."),
-                                        is_error: true,
-                                    });
-                                }
-                            }
-                        }
+                        let (requested, memory_requests, rejected) =
+                            sort_calls(&turn.tool_calls, &commands, memory_tool);
                         tracing::info!(
                             model = %turn.model,
                             first_text_ms = first_piece.map(|d| d.as_millis() as u64),
                             total_ms = started.elapsed().as_millis() as u64,
                             commands = requested.len(),
+                            memory = memory_requests.len(),
                             stop = %turn.stop_reason,
                             "ответ нейросети"
                         );
                         // Сначала ход в историю (он открывает ожидание результатов),
                         // затем — результаты отклонённых вызовов.
+                        let record = exchange(&question, &turn, &memory_requests);
                         conversation.commit(user, &turn, Instant::now());
                         for outcome in rejected {
                             conversation.record_outcome(outcome);
@@ -285,7 +380,15 @@ fn worker(
                         events(BrainEvent::Done {
                             generation,
                             commands: requested,
+                            memory: memory_requests,
                         });
+                        // После `Done`: запись (с шифрованием) не задерживает речь.
+                        if let Err(e) = day_log.append(local_now(), record) {
+                            tracing::warn!(
+                                error = %jarvis_core::error_chain(&e),
+                                "журнал разговоров не записан"
+                            );
+                        }
                     }
                     Err(LlmError::Cancelled) => {
                         tracing::info!("ответ нейросети прерван");
@@ -445,6 +548,8 @@ mod tests {
     struct Scripted {
         turns: Mutex<Vec<Result<AssistantTurn, LlmError>>>,
         seen: Seen,
+        systems: Arc<Mutex<Vec<String>>>,
+        tools: Arc<Mutex<Vec<usize>>>,
     }
 
     impl LanguageModel for Scripted {
@@ -455,6 +560,8 @@ mod tests {
             on_text: &mut dyn FnMut(&str),
         ) -> Result<AssistantTurn, LlmError> {
             self.seen.lock().unwrap().push(request.messages.to_vec());
+            self.systems.lock().unwrap().push(request.system.to_owned());
+            self.tools.lock().unwrap().push(request.tools.len());
             let turn = self.turns.lock().unwrap().remove(0)?;
             // Текст — кусками, как в потоке.
             for piece in turn.text.split_inclusive(' ') {
@@ -503,29 +610,162 @@ mod tests {
     /// Какие сообщения модель получила в каждом запросе.
     type Seen = Arc<Mutex<Vec<Vec<Value>>>>;
 
+    fn options() -> BrainOptions {
+        BrainOptions {
+            conversation: Duration::from_secs(300),
+            ledger: Some(Ledger::in_memory(local_now())),
+            day_log: DayLog::disabled(),
+            memory_tool: true,
+        }
+    }
+
     fn spawn(turns: Vec<Result<AssistantTurn, LlmError>>) -> (Brain, Receiver<BrainEvent>, Seen) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let model_seen = Arc::clone(&seen);
+        let (brain, rx, probe) = spawn_with(turns, options());
+        (brain, rx, probe.seen)
+    }
+
+    /// Что видела поддельная модель.
+    struct Probe {
+        seen: Seen,
+        systems: Arc<Mutex<Vec<String>>>,
+        tools: Arc<Mutex<Vec<usize>>>,
+    }
+
+    fn spawn_with(
+        turns: Vec<Result<AssistantTurn, LlmError>>,
+        options: BrainOptions,
+    ) -> (Brain, Receiver<BrainEvent>, Probe) {
+        let probe = Probe {
+            seen: Arc::new(Mutex::new(Vec::new())),
+            systems: Arc::new(Mutex::new(Vec::new())),
+            tools: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (seen, systems, tools) = (
+            Arc::clone(&probe.seen),
+            Arc::clone(&probe.systems),
+            Arc::clone(&probe.tools),
+        );
         let script = Mutex::new(Some(turns));
         let factory: ModelFactory = Box::new(move || {
             let turns = script.lock().unwrap().take().unwrap_or_default();
             Ok(Box::new(Scripted {
                 turns: Mutex::new(turns),
-                seen: Arc::clone(&model_seen),
+                seen: Arc::clone(&seen),
+                systems: Arc::clone(&systems),
+                tools: Arc::clone(&tools),
             }) as Box<dyn LanguageModel>)
         });
         let (tx, rx) = mpsc::channel();
         let brain = Brain::spawn(
             factory,
             commands(),
-            Duration::from_secs(300),
-            Some(Ledger::in_memory(local_now())),
+            options,
             Box::new(move |e| {
                 let _ = tx.send(e);
             }),
         )
         .unwrap();
-        (brain, rx, seen)
+        (brain, rx, probe)
+    }
+
+    /// Ход с вызовом инструмента памяти.
+    fn memory_turn(text: &str, id: &str, input: Value) -> AssistantTurn {
+        let mut t = turn(text, &[]);
+        t.blocks
+            .push(json!({"type": "tool_use", "id": id, "name": MEMORY_TOOL, "input": input}));
+        t.tool_calls.push(ToolCall {
+            id: id.into(),
+            name: MEMORY_TOOL.into(),
+            input: Some(input),
+        });
+        t.stop_reason = "tool_use".into();
+        t
+    }
+
+    /// Дождаться `Done` и вернуть действия с памятью.
+    fn memory_done(rx: &Receiver<BrainEvent>) -> Vec<MemoryRequest> {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                BrainEvent::Done { memory, .. } => return memory,
+                BrainEvent::Failed { failure, .. } => panic!("{failure:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn memory_requests_go_to_core_and_block_enters_next_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.day_log = DayLog::open(dir.path(), false);
+        let (brain, rx, probe) = spawn_with(
+            vec![
+                Ok(memory_turn(
+                    "Запомню, сэр.",
+                    "m1",
+                    json!({"op": "remember", "text": "Пары по средам"}),
+                )),
+                Ok(memory_turn("Хорошо.", "m2", json!({"op": "drop"}))),
+                Ok(turn("Не знаю, сэр.", &[])),
+                Ok(turn("По средам, сэр.", &[])),
+            ],
+            opts,
+        );
+        brain.ask(1, "запомни, что пары по средам".into(), None);
+        let memory = memory_done(&rx);
+        assert_eq!(memory.len(), 1);
+        assert!(
+            matches!(&memory[0].op, MemoryOp::Remember { text, .. } if text == "Пары по средам")
+        );
+        // Кривой вызов — отказ модели, не ядру.
+        brain.ask(2, "ещё".into(), None);
+        assert!(memory_done(&rx).is_empty());
+        // Блок памяти — с нового разговора; внутри разговора подсказка та же.
+        brain.set_memory(Some(
+            "Что ты помнишь о пользователе:\n[f1] Пары по средам".into(),
+        ));
+        brain.ask(3, "когда пары?".into(), None);
+        let _ = memory_done(&rx);
+        let systems = probe.systems.lock().unwrap().clone();
+        assert!(!systems[2].contains("[f1]"), "разговор ещё тот же");
+        brain.forget();
+        brain.ask(4, "когда пары?".into(), None);
+        let _ = memory_done(&rx);
+        let systems = probe.systems.lock().unwrap().clone();
+        assert!(systems[3].contains("[f1] Пары по средам"), "{}", systems[3]);
+        assert!(probe.tools.lock().unwrap().iter().all(|&n| n == 2));
+        // Журнал дня: обмены с вопросами, ответами и просьбами к памяти.
+        // Запись идёт после `Done` — подождать последнюю.
+        let day_log = DayLog::open(dir.path(), false);
+        let mut log = Vec::new();
+        for _ in 0..200 {
+            log = day_log.read(local_now().date()).unwrap_or_default();
+            if log.len() == 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0].question, "запомни, что пары по средам");
+        assert_eq!(log[0].tools, ["memory remember «Пары по средам»"]);
+        assert!(log[1].tools.is_empty(), "отклонённое не пишется");
+    }
+
+    #[test]
+    fn without_memory_there_is_no_memory_tool() {
+        let mut opts = options();
+        opts.memory_tool = false;
+        let (brain, rx, probe) = spawn_with(
+            vec![Ok(memory_turn(
+                "Запомню.",
+                "m1",
+                json!({"op": "remember", "text": "x y z"}),
+            ))],
+            opts,
+        );
+        brain.ask(1, "запомни".into(), None);
+        assert!(memory_done(&rx).is_empty());
+        assert_eq!(probe.tools.lock().unwrap()[0], 1);
     }
 
     /// Собрать события до конца ответа.
@@ -630,11 +870,12 @@ mod tests {
     #[test]
     fn missing_key_is_reported() {
         let (tx, rx) = mpsc::channel();
+        let mut opts = options();
+        opts.ledger = None;
         let brain = Brain::spawn(
             Box::new(|| Err(LlmError::NoKey)),
             commands(),
-            Duration::from_secs(300),
-            None,
+            opts,
             Box::new(move |e| {
                 let _ = tx.send(e);
             }),

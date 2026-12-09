@@ -48,6 +48,7 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub session: Session,
     pub llm: Llm,
+    pub memory: Memory,
     pub logging: Logging,
     pub paths: Paths,
 }
@@ -237,6 +238,20 @@ pub struct Llm {
     /// Курс для показа расхода в рублях; 0 — показывать в долларах.
     pub rub_per_usd: f64,
 }
+
+/// Долгая память нейросети: факты о пользователе и журнал разговоров.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Memory {
+    /// Помнить факты («запомни, что…») и писать журнал разговоров.
+    pub enabled: bool,
+    /// Шифровать файлы памяти ключом учётной записи Windows.
+    pub encrypt: bool,
+    /// Больше фактов — неважные и давние уходят в архив.
+    pub max_facts: u32,
+}
+
+pub const MEMORY_MAX_FACTS_RANGE: std::ops::RangeInclusive<u32> = 10..=2000;
 
 pub const LLM_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const LLM_THINKING: [&str; 2] = ["adaptive", "between_tools"];
@@ -545,6 +560,11 @@ impl Config {
                 "«{}» — адрес вида https://сервер или пусто (напрямую в Anthropic)",
                 self.llm.server
             ),
+        );
+        check(
+            MEMORY_MAX_FACTS_RANGE.contains(&self.memory.max_facts),
+            "memory.max_facts",
+            out_of_range(self.memory.max_facts, &MEMORY_MAX_FACTS_RANGE),
         );
         check(
             RUB_PER_USD_RANGE.contains(&self.llm.rub_per_usd),
