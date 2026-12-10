@@ -248,6 +248,10 @@ struct AnswerTurn {
     /// Уже зазвучало хоть что-то (ответ или «Секунду, сэр»).
     spoken: bool,
     cue_played: bool,
+    /// Пришёл первый текст ответа (дальше «Секунду, сэр» не нужна).
+    text_arrived: bool,
+    /// Зазвучало первое предложение самого ответа (для замера задержки).
+    answer_started: bool,
     /// Нейросеть закончила (ответом или ошибкой).
     done: bool,
     failure: Option<Failure>,
@@ -2590,6 +2594,8 @@ impl Core {
             next_sentence: SENTENCE_ID_BASE,
             spoken: false,
             cue_played: false,
+            text_arrived: false,
+            answer_started: false,
             done: false,
             failure: None,
             commands: Vec::new(),
@@ -2620,6 +2626,9 @@ impl Core {
                 }
             }
             BrainEvent::Text { generation, text } if current(generation, &self.answer) => {
+                if let Some(answer) = self.answer.as_mut() {
+                    answer.text_arrived = true;
+                }
                 if let Some(question) = self.answer.as_ref().map(|a| a.question.clone()) {
                     self.show_answer_text(&question, &text, AnswerStatus::Answering);
                 }
@@ -2836,7 +2845,10 @@ impl Core {
             });
             return;
         }
-        if !answer.cue_played && thinking_cue_due(answer.asked, now, answer.spoken, answer.done) {
+        if !answer.cue_played
+            && !answer.spoken
+            && thinking_cue_due(answer.asked, now, answer.text_arrived, answer.done)
+        {
             if let Some(answer) = self.answer.as_mut() {
                 answer.cue_played = true;
             }
@@ -2855,9 +2867,13 @@ impl Core {
                         self.gate.mute_for(duration + ECHO_TAIL);
                         self.spoke_pending += duration + ECHO_TAIL;
                         answer.queue.playing(now, duration);
-                        if !std::mem::replace(&mut answer.spoken, true) {
+                        answer.spoken = true;
+                        // Отдельный флаг: после «Секунду, сэр» `spoken` уже
+                        // стоит, а замер нужен и тогда.
+                        if !std::mem::replace(&mut answer.answer_started, true) {
                             tracing::info!(
                                 ms = now.duration_since(answer.asked).as_millis() as u64,
+                                cue = answer.cue_played,
                                 "ответ нейросети зазвучал"
                             );
                         }

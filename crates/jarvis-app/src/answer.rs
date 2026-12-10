@@ -5,8 +5,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Через сколько без первого предложения сказать «Секунду, сэр».
-pub const THINKING_CUE_AFTER: Duration = Duration::from_millis(1500);
+/// Через сколько без первого слова ответа сказать «Секунду, сэр». Первое
+/// слово от сервера приходит через 1,4–3,1 с (замер 2026-12-06): при 1,5 с
+/// реплика звучала почти всегда, и готовый ответ ждал её конца (~1 с).
+pub const THINKING_CUE_AFTER: Duration = Duration::from_millis(2500);
 
 #[derive(Debug)]
 pub struct SpeechQueue<T> {
@@ -79,9 +81,11 @@ impl<T> SpeechQueue<T> {
     }
 }
 
-/// Сказать ли «Секунду, сэр»: ответ ещё не начал звучать и задерживается.
-pub fn thinking_cue_due(asked: Instant, now: Instant, anything_spoken: bool, done: bool) -> bool {
-    !anything_spoken && !done && now.duration_since(asked) >= THINKING_CUE_AFTER
+/// Сказать ли «Секунду, сэр»: от нейросети ещё ни слова и ответ
+/// задерживается. Текст уже пошёл — первое предложение вот-вот зазвучит, и
+/// реплика только задержала бы его.
+pub fn thinking_cue_due(asked: Instant, now: Instant, text_arrived: bool, done: bool) -> bool {
+    !text_arrived && !done && now.duration_since(asked) >= THINKING_CUE_AFTER
 }
 
 #[cfg(test)]
@@ -130,7 +134,14 @@ mod tests {
         let late = t0 + THINKING_CUE_AFTER;
         assert!(!thinking_cue_due(t0, t0, false, false));
         assert!(thinking_cue_due(t0, late, false, false));
-        assert!(!thinking_cue_due(t0, late, true, false), "уже звучит ответ");
+        assert!(
+            !thinking_cue_due(t0, late, true, false),
+            "текст ответа уже идёт"
+        );
+        assert!(
+            !thinking_cue_due(t0, t0 + Duration::from_millis(1500), false, false),
+            "1,5 с — ещё рано: обычно ответ успевает"
+        );
         assert!(!thinking_cue_due(t0, late, false, true), "ответ уже пришёл");
     }
 }
