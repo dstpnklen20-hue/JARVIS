@@ -83,6 +83,8 @@ pub enum UiMsg {
     LlmSpend(Option<String>),
     /// Данные для страницы окна как есть (раздел «Память»).
     Page(serde_json::Value),
+    /// Тихий режим включён / выключен.
+    Quiet(bool),
 }
 
 /// Действие пользователя в меню.
@@ -90,6 +92,7 @@ pub enum UiMsg {
 pub enum MenuAction {
     OpenWindow,
     TogglePause,
+    ToggleQuiet,
     ForgetPermissions,
     ReloadCommands,
     ToggleAutostart,
@@ -100,6 +103,7 @@ pub struct Tray {
     icon: TrayIcon,
     open: MenuItem,
     pause: CheckMenuItem,
+    quiet: CheckMenuItem,
     forget: MenuItem,
     reload: MenuItem,
     autostart: CheckMenuItem,
@@ -112,6 +116,7 @@ impl Tray {
     pub fn new(autostart_on: bool) -> anyhow::Result<Self> {
         let open = MenuItem::new("Открыть Джарвиса", true, None);
         let pause = CheckMenuItem::new("Пауза", true, false, None);
+        let quiet = CheckMenuItem::new("Тихий режим", true, false, None);
         let autostart =
             CheckMenuItem::new("Запускать при входе в Windows", true, autostart_on, None);
         let reload = MenuItem::new("Обновить команды", true, None);
@@ -122,6 +127,7 @@ impl Tray {
             &open,
             &PredefinedMenuItem::separator(),
             &pause,
+            &quiet,
             &reload,
             &forget,
             &autostart,
@@ -142,6 +148,7 @@ impl Tray {
             icon,
             open,
             pause,
+            quiet,
             reload,
             forget,
             autostart,
@@ -164,6 +171,11 @@ impl Tray {
         }
         self.pause.set_checked(indicator == Indicator::Paused);
         self.shown = indicator;
+    }
+
+    /// Отметка «Тихий режим» в меню.
+    pub fn set_quiet(&self, on: bool) {
+        self.quiet.set_checked(on);
     }
 
     /// Показать состояние автозапуска (после переключения или ошибки).
@@ -190,6 +202,8 @@ impl Tray {
             Some(MenuAction::OpenWindow)
         } else if event.id == *self.pause.id() {
             Some(MenuAction::TogglePause)
+        } else if event.id == *self.quiet.id() {
+            Some(MenuAction::ToggleQuiet)
         } else if event.id == *self.reload.id() {
             Some(MenuAction::ReloadCommands)
         } else if event.id == *self.forget.id() {

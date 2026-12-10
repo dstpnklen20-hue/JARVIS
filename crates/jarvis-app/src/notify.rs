@@ -15,6 +15,8 @@ pub const TIMER_TAG: &str = "jarvis-timer";
 pub const STARTUP_TAG: &str = "jarvis-startup";
 /// Дневной лимит расхода на нейросеть (80 % и исчерпан).
 pub const LIMIT_TAG: &str = "jarvis-limit";
+/// Тихий режим включён.
+pub const QUIET_TAG: &str = "jarvis-quiet";
 
 /// Показать уведомление (в своём потоке; ошибка — в лог).
 pub fn notify(icon: Option<PathBuf>, title: String, body: String, tag: &'static str, silent: bool) {

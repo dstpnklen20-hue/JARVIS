@@ -212,6 +212,8 @@ pub struct WindowModel {
     pub timers: Vec<Timer>,
     /// Расход на нейросеть за сегодня — в строке «Нейросети».
     pub llm_spend: Option<String>,
+    /// Тихий режим — в строке «Микрофон».
+    pub quiet: bool,
     /// Панель задачи изменилась, а окну ещё не отправлена (не чаще
     /// [`TASK_EVERY`] — Клод бывает быстр).
     task_dirty: bool,
@@ -231,6 +233,7 @@ impl Default for WindowModel {
             task: None,
             timers: Vec::new(),
             llm_spend: None,
+            quiet: false,
             task_dirty: false,
             task_due: Instant::now(),
             usage: None,
@@ -326,6 +329,9 @@ impl WindowModel {
         match (&self.indicator, &self.mic) {
             (Indicator::Problem(why), _) => json!({ "level": "bad", "text": why }),
             (Indicator::Paused, _) => json!({ "level": "info", "text": "на паузе — освобождён" }),
+            (_, Some(name)) if self.quiet => {
+                json!({ "level": "info", "text": format!("тихий режим · {name}") })
+            }
             (_, Some(name)) => json!({ "level": "ok", "text": name }),
             (_, None) => json!({ "level": "warn", "text": "открывается…" }),
         }
@@ -747,6 +753,13 @@ mod tests {
         let update = model.state_update();
         assert_eq!(update["status"]["mic"]["text"], "Микрофон (ME6S)");
         assert!(update["problem"].is_null());
+        model.quiet = true;
+        let update = model.state_update();
+        assert_eq!(
+            update["status"]["mic"]["text"],
+            "тихий режим · Микрофон (ME6S)"
+        );
+        assert_eq!(update["status"]["mic"]["level"], "info");
     }
 
     #[test]

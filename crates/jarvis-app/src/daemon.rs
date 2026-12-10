@@ -236,6 +236,13 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                     }
                     model.heard = text;
                 }
+                UiMsg::Quiet(on) => {
+                    tray.set_quiet(on);
+                    model.quiet = on;
+                    if let Some(w) = &window {
+                        w.update(&model.state_update());
+                    }
+                }
                 UiMsg::Mic(name) => {
                     model.mic = Some(name);
                     if let Some(w) = &window {
@@ -395,6 +402,9 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
             },
             Some(MenuAction::TogglePause) => {
                 let _ = core_tx.send(CoreMsg::TogglePause);
+            }
+            Some(MenuAction::ToggleQuiet) => {
+                let _ = core_tx.send(CoreMsg::ToggleQuiet);
             }
             Some(MenuAction::ForgetPermissions) => {
                 let _ = core_tx.send(CoreMsg::ForgetPermissions);

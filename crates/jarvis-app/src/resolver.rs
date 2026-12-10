@@ -76,6 +76,10 @@ pub const BUILTIN_DIALOG_OFF: &str = "builtin:dialog_off";
 /// Отключиться: не слушать даже «Джарвис», но остаться открытым (пауза;
 /// включить — щелчок по реактору или «Пауза» в трее).
 pub const BUILTIN_SLEEP: &str = "builtin:sleep";
+/// Тихий режим: команды выполняются, но Джарвис молчит (ответы нейросети —
+/// в окне, таймеры — уведомлением). Микрофон работает — выйти можно голосом.
+pub const BUILTIN_QUIET_ON: &str = "builtin:quiet_on";
+pub const BUILTIN_QUIET_OFF: &str = "builtin:quiet_off";
 /// Закрыть окно с ответом нейросети.
 pub const BUILTIN_CLOSE_ANSWER: &str = "builtin:close_answer";
 /// Задача Клоду: как идёт, отменить, открыть сессию в Claude Desktop.
@@ -115,6 +119,28 @@ const BUILTINS: &[(&str, &[&str])] = &[
             "иди спать",
             "режим сна",
             "перестань слушать",
+        ],
+    ),
+    (
+        BUILTIN_QUIET_ON,
+        &[
+            "тихий режим",
+            "включи тихий режим",
+            "перейди в тихий режим",
+            "не беспокой",
+            "не беспокоить",
+            "режим не беспокоить",
+        ],
+    ),
+    (
+        BUILTIN_QUIET_OFF,
+        &[
+            "говори",
+            "можешь говорить",
+            "можно говорить",
+            "выключи тихий режим",
+            "выйди из тихого режима",
+            "обычный режим",
         ],
     ),
     (
@@ -218,6 +244,12 @@ const BUILTINS: &[(&str, &[&str])] = &[
 pub fn is_dialog_pair(first: &str, second: &str) -> bool {
     let dialog = |id: &str| id == BUILTIN_DIALOG_ON || id == BUILTIN_DIALOG_OFF;
     dialog(first) && dialog(second)
+}
+
+/// «Включи» и «выключи тихий режим» — то же: решает состояние.
+pub fn is_quiet_pair(first: &str, second: &str) -> bool {
+    let quiet = |id: &str| id == BUILTIN_QUIET_ON || id == BUILTIN_QUIET_OFF;
+    quiet(first) && quiet(second)
 }
 
 pub fn is_builtin(id: &str) -> bool {
@@ -765,6 +797,20 @@ mod tests {
         assert_eq!(id("джарвис как там задача"), BUILTIN_CLAUDE_STATUS);
         assert_eq!(id("отмени задачу клода"), BUILTIN_CLAUDE_CANCEL);
         assert_eq!(id("покажи задачу клода"), BUILTIN_CLAUDE_OPEN);
+    }
+
+    #[test]
+    fn quiet_mode_phrases_resolve() {
+        assert_eq!(id("джарвис тихий режим"), BUILTIN_QUIET_ON);
+        assert_eq!(id("не беспокой"), BUILTIN_QUIET_ON);
+        assert_eq!(id("режим не беспокоить"), BUILTIN_QUIET_ON);
+        assert_eq!(id("джарвис говори"), BUILTIN_QUIET_OFF);
+        assert_eq!(id("можешь говорить"), BUILTIN_QUIET_OFF);
+        assert_eq!(id("выйди из тихого режима"), BUILTIN_QUIET_OFF);
+        // «Помолчи» — по-прежнему стоп, а не тихий режим.
+        assert_eq!(id("помолчи"), BUILTIN_STOP);
+        assert!(is_quiet_pair(BUILTIN_QUIET_ON, BUILTIN_QUIET_OFF));
+        assert!(!is_quiet_pair(BUILTIN_QUIET_ON, BUILTIN_DIALOG_ON));
     }
 
     #[test]

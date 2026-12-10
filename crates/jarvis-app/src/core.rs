@@ -27,9 +27,10 @@ use jarvis_app::notify;
 use jarvis_app::resolver::{
     BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
     BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_MEMORY_FORGET,
-    BUILTIN_RELOAD_COMMANDS, BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET,
-    BUILTIN_TIMER_STATUS, CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT,
-    hotword_phrases, is_builtin, is_dialog_pair, spoken_phrase,
+    BUILTIN_QUIET_OFF, BUILTIN_QUIET_ON, BUILTIN_RELOAD_COMMANDS, BUILTIN_SLEEP, BUILTIN_STOP,
+    BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS, CommandResolver, EXACT_SCORE,
+    EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases, is_builtin, is_dialog_pair,
+    is_quiet_pair, spoken_phrase,
 };
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::sleep::{self as dream_sleep, Dream, SleepState, Task as SleepTask};
@@ -112,6 +113,8 @@ pub enum CoreMsg {
         event: ClaudeMsg,
     },
     TogglePause,
+    /// Пункт «Тихий режим» в трее.
+    ToggleQuiet,
     EmergencyStop,
     ForgetPermissions,
     ReloadCommands,
@@ -568,6 +571,9 @@ pub struct Core {
     alarms: VecDeque<String>,
     /// Сигнал прозвучал — эта фраза следом.
     alarm_speech: Option<String>,
+    /// Тихий режим: команды выполняются, но ни звука — ни ответов пакета, ни
+    /// синтеза, ни сигнала таймера (ответ нейросети — в окне).
+    quiet: bool,
     alarm_clip: Clip,
     toast_icon: Option<PathBuf>,
 }
@@ -726,6 +732,7 @@ impl Core {
             timers: Timers::default(),
             alarms: VecDeque::new(),
             alarm_speech: None,
+            quiet: false,
             alarm_clip: timer::alarm_clip(),
             toast_icon: p.toast_icon,
         })
@@ -736,6 +743,10 @@ impl Core {
             match rx.recv_timeout(CORE_TICK) {
                 Ok(CoreMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(CoreMsg::TogglePause) => self.apply(Event::TogglePause),
+                Ok(CoreMsg::ToggleQuiet) => {
+                    let on = !self.quiet;
+                    self.set_quiet(on);
+                }
                 Ok(CoreMsg::EmergencyStop) => self.emergency_stop(Stop::Hotkey),
                 Ok(CoreMsg::ForgetPermissions) => self.forget_permissions("трей"),
                 Ok(CoreMsg::WindowCommands) => self.send_window_commands(),
@@ -1088,6 +1099,15 @@ impl Core {
                     now,
                 );
             }
+            Resolution::Ambiguous { first, second } if is_quiet_pair(&first, &second) => {
+                let id = if self.quiet {
+                    BUILTIN_QUIET_OFF
+                } else {
+                    BUILTIN_QUIET_ON
+                };
+                tracing::info!(%id, "тихий режим: включи или выключи — решаю по состоянию");
+                self.command(id.to_owned(), t.text, 1.0, SlotValues::new(), now);
+            }
             Resolution::Ambiguous { first, second } => {
                 tracing::info!(%first, %second, "неоднозначно — переспрашиваю");
                 // Уточняющий вопрос — только после «Джарвис»: в FOLLOW_UP
@@ -1147,6 +1167,24 @@ impl Core {
                 self.play(Reply::Done);
             }
             self.apply(Event::Pause);
+            return;
+        }
+        if id == BUILTIN_QUIET_ON || id == BUILTIN_QUIET_OFF {
+            // Безвредные встроенные — без вопроса; дальше — как выполненная
+            // команда (ожидание следующей), но без «Запрос выполнен».
+            let on = id == BUILTIN_QUIET_ON;
+            let approval = Approval {
+                heard,
+                note: PermissionNote::Builtin,
+                answered_by: None,
+            };
+            let changed = on != self.quiet;
+            self.write_journal(&approval, &id, if changed { "ok" } else { "nothing" }, None);
+            self.apply(Event::Question);
+            self.apply(Event::ActionFinished { reply: None });
+            if changed {
+                self.set_quiet(on);
+            }
             return;
         }
         if id == BUILTIN_CLOSE_ANSWER {
@@ -2364,14 +2402,17 @@ impl Core {
         if !fired.is_empty() {
             for t in &fired {
                 tracing::info!(secs = t.secs, "таймер сработал");
+                // В тихом режиме сигнала и фразы не будет — уведомление со звуком.
                 notify::notify(
                     self.toast_icon.clone(),
                     "Время вышло".into(),
                     format!("Таймер на {}", timer::duration_words(t.secs)),
                     notify::TIMER_TAG,
-                    true,
+                    !self.quiet,
                 );
-                self.alarms.push_back(timer::fired_speech(t.secs));
+                if !self.quiet {
+                    self.alarms.push_back(timer::fired_speech(t.secs));
+                }
             }
             self.show_timers();
         }
@@ -2565,6 +2606,9 @@ impl Core {
         };
         match event {
             BrainEvent::Sentence { generation, text } if current(generation, &self.answer) => {
+                if self.quiet {
+                    return; // тихий режим — ответ только в окне
+                }
                 let Some(speech) = self.speech.as_ref().filter(|_| self.speech_ready) else {
                     tracing::warn!("голоса синтеза нет — ответ только текстом в журнале");
                     return;
@@ -2684,6 +2728,38 @@ impl Core {
         );
     }
 
+    /// Включить или выключить тихий режим (голосом или из трея).
+    fn set_quiet(&mut self, on: bool) {
+        if self.quiet == on {
+            return;
+        }
+        tracing::info!(on, "тихий режим");
+        if on {
+            // Звучащее — оборвать, очередь сигналов таймера — забыть.
+            self.player.stop();
+            self.gate.cut_to(ECHO_TAIL);
+            self.speaking = None;
+            self.alarms.clear();
+            self.alarm_speech = None;
+            self.quiet = true;
+            notify::notify(
+                self.toast_icon.clone(),
+                "Тихий режим".into(),
+                "Команды выполняю молча, ответы нейросети — в окне, таймеры — уведомлением. \
+                 Выключить: «Джарвис, говори» или «Тихий режим» в меню трея."
+                    .into(),
+                notify::QUIET_TAG,
+                true,
+            );
+        } else {
+            self.quiet = false;
+            if !self.speak("Снова на связи, сэр.".into(), Purpose::Notice) {
+                self.play(Reply::Done);
+            }
+        }
+        self.send_ui(UiMsg::Quiet(on));
+    }
+
     /// Что сказать, если ответа нет.
     fn say_failure(&mut self, failure: &Failure) {
         match failure {
@@ -2699,7 +2775,8 @@ impl Core {
 
     /// Показать (или обновить) окно с вопросом и ответом.
     fn show_answer_text(&mut self, question: &str, answer: &str, status: AnswerStatus) {
-        if !self.config.llm.show_window {
+        // В тихом режиме окно — единственный способ узнать ответ.
+        if !self.config.llm.show_window && !self.quiet {
             return;
         }
         let view = AnswerView {
@@ -2728,6 +2805,9 @@ impl Core {
     /// Ответ из пакета внутри ответа нейросети: следующее предложение
     /// подождёт, пока он прозвучит.
     fn play_in_answer(&mut self, reply: Reply) {
+        if self.quiet {
+            return;
+        }
         let reply = match reply.fallback() {
             Some(fallback) if self.pack.variants(reply).is_empty() => fallback,
             _ => reply,
@@ -2766,20 +2846,25 @@ impl Core {
             return;
         };
         if let Some(clip) = answer.queue.next(now) {
-            match self.player.play_clip(&clip) {
-                Ok(duration) => {
-                    self.gate.mute_for(duration + ECHO_TAIL);
-                    self.spoke_pending += duration + ECHO_TAIL;
-                    answer.queue.playing(now, duration);
-                    if !std::mem::replace(&mut answer.spoken, true) {
-                        tracing::info!(
-                            ms = now.duration_since(answer.asked).as_millis() as u64,
-                            "ответ нейросети зазвучал"
-                        );
+            // Озвучено до тихого режима — не проигрывать, очередь — пропустить.
+            if self.quiet {
+                answer.queue.playing(now, Duration::ZERO);
+            } else {
+                match self.player.play_clip(&clip) {
+                    Ok(duration) => {
+                        self.gate.mute_for(duration + ECHO_TAIL);
+                        self.spoke_pending += duration + ECHO_TAIL;
+                        answer.queue.playing(now, duration);
+                        if !std::mem::replace(&mut answer.spoken, true) {
+                            tracing::info!(
+                                ms = now.duration_since(answer.asked).as_millis() as u64,
+                                "ответ нейросети зазвучал"
+                            );
+                        }
                     }
-                }
-                Err(e) => {
-                    tracing::error!(error = %jarvis_core::error_chain(&e), "не удалось проиграть ответ")
+                    Err(e) => {
+                        tracing::error!(error = %jarvis_core::error_chain(&e), "не удалось проиграть ответ")
+                    }
                 }
             }
         }
@@ -3500,6 +3585,9 @@ impl Core {
     }
 
     fn play(&mut self, reply: Reply) {
+        if self.quiet {
+            return;
+        }
         // Старый пакет может не знать нового ответа — сказать близкий по смыслу.
         let reply = match reply.fallback() {
             Some(fallback) if self.pack.variants(reply).is_empty() => fallback,
@@ -3537,6 +3625,9 @@ impl Core {
     /// Приветствие при запуске по времени суток («Доброе утро, сэр»), если
     /// оно есть в звуковом пакете.
     fn greet(&mut self) {
+        if self.quiet {
+            return;
+        }
         let part = DayPart::from_hour(jarvis_core::journal::local_hour());
         let variants = self.pack.greetings(part);
         if variants.is_empty() {
@@ -3559,6 +3650,9 @@ impl Core {
     }
 
     fn play_sound(&mut self, sound: &Sound) {
+        if self.quiet {
+            return;
+        }
         let duration = match sound {
             Sound::Reply(key) => match Reply::ALL.into_iter().find(|r| r.key() == key) {
                 Some(r) if !self.pack.variants(r).is_empty() => self.player.play(r),
@@ -3584,6 +3678,9 @@ impl Core {
     /// Отправляет фразу на синтез. `false` — голоса нет (не настроен, ещё
     /// грузится или не загрузился).
     fn speak(&mut self, text: String, purpose: Purpose) -> bool {
+        if self.quiet {
+            return false;
+        }
         // Подробности голосом выключены — вопрос и уточнение звучат фразами
         // звукового пакета (голосом пакета), подробности — в окне.
         let details = matches!(purpose, Purpose::Ask(_) | Purpose::Clarify);
