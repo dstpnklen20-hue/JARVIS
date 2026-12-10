@@ -245,6 +245,7 @@
     outline: none;
   }
   .field { width: 210px; }
+  .field.num { width: 110px; }
   input[type=range] { width: 150px; accent-color: var(--c); }
   .val { width: 38px; text-align: right; color: var(--muted); }
   .switch { position: relative; width: 40px; height: 22px; flex: none; }
@@ -665,6 +666,14 @@
         <div class="row">
           <label>Сообщать активное окно<small>заголовок уходит на сервер вместе с вопросом</small></label>
           <span class="switch"><input type="checkbox" id="set-share-window"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Курс рубля<small>₽ за доллар — расход в рублях; 0 — в долларах</small></label>
+          <input class="field num" type="number" id="set-rub" min="0" max="10000" step="0.01">
+        </div>
+        <div class="row">
+          <label>Дневной лимит расхода<small id="limit-hint"></small></label>
+          <input class="field num" type="number" id="set-limit" min="0" max="1000000" step="1">
         </div>
         <div class="row">
           <label>Долгая память<small id="mem-row">—</small></label>
@@ -1242,9 +1251,19 @@ function fillSettings(s) {
   $("set-greet").checked = s.greet;
   options($("set-startup-report"), s.startup_reports, s.startup_report);
   $("set-share-window").checked = s.share_window;
+  $("set-rub").value = s.rub_per_usd;
+  $("set-limit").value = s.daily_limit;
+  limitHint();
   $("set-hotkey").value = s.emergency_stop;
   $("set-dry-run").checked = s.dry_run;
 }
+// Лимит — в тех же деньгах, что показ расхода: рубли при заданном курсе.
+function limitHint() {
+  const rub = Number($("set-rub").value) > 0;
+  $("limit-hint").textContent = (rub ? "в рублях" : "в долларах") +
+    " за день, до полуночи; на 80 % — уведомление; 0 — без лимита";
+}
+$("set-rub").addEventListener("input", limitHint);
 $("set-follow").addEventListener("input", (e) => { $("set-follow-val").textContent = e.target.value + " с"; });
 $("set-volume").addEventListener("input", (e) => { $("set-volume-val").textContent = e.target.value + "%"; });
 $("set-autostart").addEventListener("change", (e) => send({ type: "autostart", on: e.target.checked }));
@@ -1262,6 +1281,8 @@ $("save").addEventListener("click", () => send({
   greet: $("set-greet").checked,
   startup_report: $("set-startup-report").value,
   share_window: $("set-share-window").checked,
+  rub_per_usd: Number($("set-rub").value) || 0,
+  daily_limit: Number($("set-limit").value) || 0,
   voice_check: $("set-voice-check").checked,
   threshold: $("set-threshold").value,
 }));
@@ -1322,6 +1343,8 @@ if (native) {
       startup_reports: [{ value: "always", label: "Вслух — и «в норме», и неполадки" }, { value: "problems", label: "Вслух только неполадки" }, { value: "off", label: "Молча (уведомление)" }],
       startup_report: "always",
       share_window: false,
+      rub_per_usd: 95,
+      daily_limit: 50,
       voice_check: true,
       thresholds: [{ value: "auto", label: "Авто (по образцу)" }, { value: "0.25", label: "Мягко — 0.25" }, { value: "0.50", label: "Строго — 0.50" }],
       threshold: "auto",

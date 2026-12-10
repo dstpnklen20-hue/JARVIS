@@ -79,6 +79,10 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
                 &data_dir,
                 jarvis_app::brain::local_now(),
             )),
+            daily_limit_usd: jarvis_app::spend::daily_limit_usd(
+                config.llm.daily_limit,
+                config.llm.rub_per_usd,
+            ),
             day_log: DayLog::disabled(),
             memory_tool: memory.is_some(),
         },
@@ -178,6 +182,11 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
         );
     }
     if let Some(failure) = failed {
+        if failure == jarvis_app::brain::Failure::Limit {
+            anyhow::bail!(
+                "дневной лимит расхода исчерпан ([llm] daily_limit) — вопрос не отправлен"
+            );
+        }
         anyhow::bail!("нейросеть не ответила: {failure:?}");
     }
     let ms = |d: Option<Duration>| d.map_or("—".into(), |d| format!("{} мс", d.as_millis()));

@@ -13,6 +13,8 @@ pub const CLAUDE_TAG: &str = "jarvis-claude";
 pub const TIMER_TAG: &str = "jarvis-timer";
 /// Неполадки, найденные самопроверкой при запуске.
 pub const STARTUP_TAG: &str = "jarvis-startup";
+/// Дневной лимит расхода на нейросеть (80 % и исчерпан).
+pub const LIMIT_TAG: &str = "jarvis-limit";
 
 /// Показать уведомление (в своём потоке; ошибка — в лог).
 pub fn notify(icon: Option<PathBuf>, title: String, body: String, tag: &'static str, silent: bool) {

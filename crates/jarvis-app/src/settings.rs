@@ -10,8 +10,8 @@ use std::path::Path;
 
 use jarvis_core::Config;
 use jarvis_core::config::{
-    DEFAULT_FILE, FOLLOW_UP_SECS_RANGE, STARTUP_REPORTS, SYSTEM_DEFAULT_DEVICE, SpeakerThreshold,
-    USER_FILE, VOLUME_RANGE, resolve,
+    DAILY_LIMIT_RANGE, DEFAULT_FILE, FOLLOW_UP_SECS_RANGE, RUB_PER_USD_RANGE, STARTUP_REPORTS,
+    SYSTEM_DEFAULT_DEVICE, SpeakerThreshold, USER_FILE, VOLUME_RANGE, resolve,
 };
 use jarvis_core::root::project_path;
 use serde::Deserialize;
@@ -40,6 +40,10 @@ pub struct SettingsForm {
     pub startup_report: String,
     /// Сообщать нейросети активное окно.
     pub share_window: bool,
+    /// Курс для показа расхода в рублях; 0 — в долларах.
+    pub rub_per_usd: f64,
+    /// Дневной лимит расхода (в деньгах показа); 0 — без лимита.
+    pub daily_limit: f64,
     /// Откликаться только на ваш голос.
     pub voice_check: bool,
     /// Порог сходства голоса: «auto» или число 0.10–0.90.
@@ -168,6 +172,8 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
             .collect::<Vec<_>>(),
         "startup_report": config.general.startup_report,
         "share_window": config.llm.share_window,
+        "rub_per_usd": config.llm.rub_per_usd,
+        "daily_limit": config.llm.daily_limit,
         "voice_check": config.speaker.verify,
         "thresholds": THRESHOLDS
             .iter()
@@ -210,6 +216,12 @@ pub fn save(
             "ожидание команды",
             &form.follow_up_secs.to_string(),
         ));
+    }
+    if !RUB_PER_USD_RANGE.contains(&form.rub_per_usd) {
+        return Err(unknown("курс рубля", &form.rub_per_usd.to_string()));
+    }
+    if !DAILY_LIMIT_RANGE.contains(&form.daily_limit) {
+        return Err(unknown("дневной лимит", &form.daily_limit.to_string()));
     }
     let hotkey = form.emergency_stop.trim();
     if !hotkey.is_empty() && jarvis_platform::parse_hotkey(hotkey).is_err() {
@@ -336,6 +348,14 @@ fn apply(
         set(&mut doc, "llm", "share_window", form.share_window.into())?;
         changed.push("активное окно для нейросети");
     }
+    if differs(form.rub_per_usd, config.llm.rub_per_usd) {
+        set(&mut doc, "llm", "rub_per_usd", form.rub_per_usd.into())?;
+        changed.push("курс рубля");
+    }
+    if differs(form.daily_limit, config.llm.daily_limit) {
+        set(&mut doc, "llm", "daily_limit", form.daily_limit.into())?;
+        changed.push("дневной лимит");
+    }
     if form.voice_check != config.speaker.verify {
         set(&mut doc, "speaker", "verify", form.voice_check.into())?;
         changed.push("проверка голоса");
@@ -375,6 +395,11 @@ fn set(
         }
     }
     Ok(())
+}
+
+/// Числа из окна приходят через JSON — сравнивать с допуском.
+fn differs(a: f64, b: f64) -> bool {
+    (a - b).abs() > 1e-9
 }
 
 /// Порог так, как его показывает окно: «auto» или «0.35».
@@ -446,6 +471,8 @@ mod tests {
             greet: config.general.greet_on_start,
             startup_report: config.general.startup_report.clone(),
             share_window: config.llm.share_window,
+            rub_per_usd: config.llm.rub_per_usd,
+            daily_limit: config.llm.daily_limit,
             voice_check: config.speaker.verify,
             threshold: threshold_text(&config.speaker.threshold),
         }
@@ -496,6 +523,21 @@ mod tests {
         f.threshold = "auto".into();
         let (text, _) = apply(&text, &new, &f).unwrap();
         assert_eq!(threshold_text(&config(&text).speaker.threshold), "auto");
+    }
+
+    #[test]
+    fn rate_and_daily_limit_are_written() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.rub_per_usd = 95.5;
+        f.daily_limit = 50.0;
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["курс рубля", "дневной лимит"]);
+        let new = config(&text);
+        assert!((new.llm.rub_per_usd - 95.5).abs() < 1e-9);
+        assert!((new.llm.daily_limit - 50.0).abs() < 1e-9);
+        // Целое число в TOML — тоже число с точкой: конфиг читается.
+        assert!(text.contains("daily_limit = 50.0"), "{text}");
     }
 
     const USER: &str = "# Ваши настройки\n[voice]\npack = \"jarvis\"   # голос из фильма\n\n[llm]\nenabled = true    # мой ключ\n";

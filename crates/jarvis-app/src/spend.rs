@@ -209,14 +209,51 @@ pub fn money(usd: f64, rub_per_usd: f64) -> String {
     }
 }
 
-/// «сегодня $0.034» — для главного окна; пусто, пока ответов не было.
-pub fn today_text(spend: &Spend, rub_per_usd: f64) -> Option<String> {
+/// Дневной лимит в долларах из настроек (`llm.daily_limit` — в тех же
+/// деньгах, что показ: рубли при заданном курсе); `None` — без лимита.
+pub fn daily_limit_usd(daily_limit: f64, rub_per_usd: f64) -> Option<f64> {
+    if !daily_limit.is_finite() || daily_limit <= 0.0 {
+        None
+    } else if rub_per_usd > 0.0 {
+        Some(daily_limit / rub_per_usd)
+    } else {
+        Some(daily_limit)
+    }
+}
+
+/// Доля лимита, после которой приходит предупреждение.
+pub const NEAR_LIMIT: f64 = 0.8;
+
+/// Насколько расход за сегодня близок к лимиту.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LimitLevel {
+    Below,
+    /// Потрачено [`NEAR_LIMIT`] лимита и больше.
+    Near,
+    /// Лимит исчерпан — новых запросов до полуночи нет.
+    Reached,
+}
+
+pub fn limit_level(spend: &Spend, limit_usd: Option<f64>) -> LimitLevel {
+    match limit_usd {
+        Some(limit) if spend.usd >= limit => LimitLevel::Reached,
+        Some(limit) if spend.usd >= limit * NEAR_LIMIT => LimitLevel::Near,
+        _ => LimitLevel::Below,
+    }
+}
+
+/// «сегодня $0.034» (с лимитом — «сегодня $0.034 из $1.00») — для главного
+/// окна; пусто, пока ответов не было.
+pub fn today_text(spend: &Spend, rub_per_usd: f64, limit_usd: Option<f64>) -> Option<String> {
     if spend.answers == 0 {
         return None;
     }
     let mut text = format!("сегодня\u{a0}{}", money(spend.usd, rub_per_usd));
     if spend.unpriced > 0 {
         text.push('+');
+    }
+    if let Some(limit) = limit_usd {
+        text.push_str(&format!(" из\u{a0}{}", money(limit, rub_per_usd)));
     }
     Some(text)
 }
@@ -315,7 +352,7 @@ mod tests {
 
     #[test]
     fn texts_for_window_and_console() {
-        assert_eq!(today_text(&Spend::default(), 0.0), None);
+        assert_eq!(today_text(&Spend::default(), 0.0, None), None);
         let spend = Spend {
             answers: 3,
             usage: usage(100, 50, 3000),
@@ -323,8 +360,12 @@ mod tests {
             unpriced: 0,
         };
         assert_eq!(
-            today_text(&spend, 0.0).as_deref(),
+            today_text(&spend, 0.0, None).as_deref(),
             Some("сегодня\u{a0}$0.004")
+        );
+        assert_eq!(
+            today_text(&spend, 95.0, Some(1.0)).as_deref(),
+            Some("сегодня\u{a0}≈\u{a0}0,40\u{a0}₽ из\u{a0}≈\u{a0}95\u{a0}₽")
         );
         let cost = AnswerCost {
             model: "claude-sonnet-5".into(),
@@ -337,5 +378,23 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("за сегодня $0.004 (3 отв.)"), "{line}");
+    }
+
+    #[test]
+    fn limit_is_in_display_money_and_has_levels() {
+        assert_eq!(daily_limit_usd(0.0, 95.0), None);
+        assert_eq!(daily_limit_usd(-5.0, 0.0), None);
+        assert_eq!(daily_limit_usd(2.0, 0.0), Some(2.0));
+        assert!((daily_limit_usd(95.0, 95.0).unwrap() - 1.0).abs() < 1e-9);
+        let spent = |usd| Spend {
+            answers: 1,
+            usd,
+            ..Spend::default()
+        };
+        assert_eq!(limit_level(&spent(100.0), None), LimitLevel::Below);
+        assert_eq!(limit_level(&spent(0.79), Some(1.0)), LimitLevel::Below);
+        assert_eq!(limit_level(&spent(0.8), Some(1.0)), LimitLevel::Near);
+        assert_eq!(limit_level(&spent(1.0), Some(1.0)), LimitLevel::Reached);
+        assert_eq!(limit_level(&spent(3.0), Some(1.0)), LimitLevel::Reached);
     }
 }

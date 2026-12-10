@@ -237,6 +237,9 @@ pub struct Llm {
     pub share_window: bool,
     /// Курс для показа расхода в рублях; 0 — показывать в долларах.
     pub rub_per_usd: f64,
+    /// Дневной лимит расхода — в тех же деньгах, что показывает окно (рубли
+    /// при заданном курсе, иначе доллары); 0 — без лимита.
+    pub daily_limit: f64,
 }
 
 /// Долгая память нейросети: факты о пользователе и журнал разговоров.
@@ -267,6 +270,7 @@ pub const LLM_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const LLM_THINKING: [&str; 2] = ["adaptive", "between_tools"];
 pub const LLM_AUTH: [&str; 2] = ["api_key", "bearer"];
 pub const RUB_PER_USD_RANGE: std::ops::RangeInclusive<f64> = 0.0..=10_000.0;
+pub const DAILY_LIMIT_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1_000_000.0;
 pub const LLM_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 256..=8192;
 pub const LLM_MEMORY_MINS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
 pub const LLM_MIN_WORDS_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
@@ -597,6 +601,14 @@ impl Config {
             format!(
                 "{} — курс рубля к доллару (0 — показывать в долларах)",
                 self.llm.rub_per_usd
+            ),
+        );
+        check(
+            DAILY_LIMIT_RANGE.contains(&self.llm.daily_limit),
+            "llm.daily_limit",
+            format!(
+                "{} — дневной лимит расхода (0 — без лимита)",
+                self.llm.daily_limit
             ),
         );
         check(

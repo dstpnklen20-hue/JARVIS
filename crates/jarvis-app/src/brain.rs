@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use crate::memory::{DayLog, Exchange};
 use crate::resolver::spoken_phrase;
-use crate::spend::{AnswerCost, Ledger, Spend, stamp};
+use crate::spend::{AnswerCost, Ledger, LimitLevel, Spend, limit_level, stamp};
 
 /// Что пошло не так — от этого зависит, что сказать.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub enum Failure {
     Busy,
     /// Модель отказалась отвечать по своим правилам.
     Refused,
+    /// Дневной лимит расхода исчерпан — запрос не отправлялся.
+    Limit,
     Other(String),
 }
 
@@ -102,6 +104,9 @@ pub struct BrainOptions {
     /// Сколько помнить разговор после последнего ответа.
     pub conversation: Duration,
     pub ledger: Option<Ledger>,
+    /// Дневной лимит в долларах ([`crate::spend::daily_limit_usd`]); `None` —
+    /// без лимита. Проверяется по `ledger` перед каждым вопросом.
+    pub daily_limit_usd: Option<f64>,
     /// Журнал разговоров по дням (`DayLog::disabled()` — не писать).
     pub day_log: DayLog,
     /// Давать модели инструмент памяти (`memory.enabled`).
@@ -251,6 +256,7 @@ fn worker(
     let BrainOptions {
         conversation: memory,
         mut ledger,
+        daily_limit_usd,
         day_log,
         memory_tool,
     } = options;
@@ -296,6 +302,21 @@ fn worker(
                 context,
             } => {
                 cancel.store(false, Ordering::Release);
+                if let Some(ledger) = ledger.as_mut() {
+                    let today = ledger.today(local_now());
+                    if limit_level(&today, daily_limit_usd) == LimitLevel::Reached {
+                        tracing::warn!(
+                            today_usd = today.usd,
+                            limit_usd = daily_limit_usd,
+                            "дневной лимит нейросети исчерпан — вопрос не отправлен"
+                        );
+                        events(BrainEvent::Failed {
+                            generation,
+                            failure: Failure::Limit,
+                        });
+                        continue;
+                    }
+                }
                 let now = Instant::now();
                 if conversation.expired(now) {
                     conversation.reset();
@@ -655,6 +676,7 @@ mod tests {
         BrainOptions {
             conversation: Duration::from_secs(300),
             ledger: Some(Ledger::in_memory(local_now())),
+            daily_limit_usd: None,
             day_log: DayLog::disabled(),
             memory_tool: true,
         }
@@ -906,6 +928,40 @@ mod tests {
         assert_eq!(spent.1.answers, 1);
         // Остаток текста — и конец ответа.
         while !matches!(next(), BrainEvent::Done { .. }) {}
+    }
+
+    #[test]
+    fn daily_limit_stops_questions_without_calling_the_model() {
+        let paid = |text: &str| {
+            let mut answer = turn(text, &[]);
+            answer.model = "claude-sonnet-5".into();
+            answer.usage = jarvis_llm::Usage {
+                input: 1000,
+                output: 1000,
+                cache_write: 0,
+                cache_read: 0,
+            }; // $0.012
+            Ok(answer)
+        };
+        let mut opts = options();
+        opts.daily_limit_usd = Some(0.02);
+        let (brain, rx, probe) = spawn_with(vec![paid("Раз."), paid("Два.")], opts);
+        // До лимита — отвечает.
+        brain.ask(1, "первый".into(), None);
+        assert!(collect(&rx).1.is_ok());
+        // Расход «сна» — в тот же учёт: вместе с ответом уже больше лимита.
+        brain.record_spend(
+            "claude-haiku-5-5".into(),
+            jarvis_llm::Usage {
+                input: 100_000,
+                output: 0,
+                cache_write: 0,
+                cache_read: 0,
+            },
+        );
+        brain.ask(2, "второй".into(), None);
+        assert_eq!(collect(&rx).1.unwrap_err(), Failure::Limit);
+        assert_eq!(probe.seen.lock().unwrap().len(), 1, "модель не спрашивали");
     }
 
     #[test]

@@ -34,7 +34,9 @@ use jarvis_app::resolver::{
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::sleep::{self as dream_sleep, Dream, SleepState, Task as SleepTask};
 use jarvis_app::speech::{self, Speech, SpeechEvent};
-use jarvis_app::spend::{Ledger, today_text};
+use jarvis_app::spend::{
+    Ledger, LimitLevel, Spend, daily_limit_usd, limit_level, money, today_text,
+};
 use jarvis_app::system::PlatformSystem;
 use jarvis_app::task_panel::{Stage, TaskPanel};
 use jarvis_app::timer::{self, Timers};
@@ -542,6 +544,10 @@ pub struct Core {
     sleep_next: Instant,
     /// «Разобрать сейчас» из окна: итог копится по частям и уходит окну.
     sleep_manual: Option<ManualSleep>,
+    /// Расход нейросети за день (из потока нейросети) — для лимита.
+    llm_today: Option<(time::Date, Spend)>,
+    /// До какого уровня лимита уже предупредили сегодня.
+    limit_warned: Option<(time::Date, LimitLevel)>,
     /// Номер вызова команды нейросети, которая сейчас выполняется: её итог
     /// (из журнала) уходит нейросети.
     llm_tool: RefCell<Option<String>>,
@@ -707,6 +713,8 @@ impl Core {
             sleep_job: None,
             sleep_next: Instant::now(),
             sleep_manual: None,
+            llm_today: None,
+            limit_warned: None,
             llm_tool: RefCell::new(None),
             text_window: None,
             text_window_close_at: None,
@@ -2597,14 +2605,83 @@ impl Core {
                     answer.failure = Some(failure);
                 }
             }
-            BrainEvent::Spent { today, .. } => {
+            BrainEvent::Spent { answer, today } => {
+                self.llm_today = Some((local_now().date(), today));
                 self.send_ui(UiMsg::LlmSpend(today_text(
                     &today,
                     self.config.llm.rub_per_usd,
+                    self.limit_usd(),
                 )));
+                // При запуске — молча: предупреждают только новые расходы.
+                if answer.is_some() {
+                    self.warn_limit(&today);
+                }
             }
             _ => {} // устаревший ответ
         }
+    }
+
+    /// Дневной лимит в долларах (`None` — без лимита).
+    fn limit_usd(&self) -> Option<f64> {
+        daily_limit_usd(self.config.llm.daily_limit, self.config.llm.rub_per_usd)
+    }
+
+    /// Лимит на сегодня исчерпан (по последнему итогу потока нейросети).
+    fn limit_reached(&self) -> bool {
+        self.llm_today.is_some_and(|(day, today)| {
+            day == local_now().date()
+                && limit_level(&today, self.limit_usd()) == LimitLevel::Reached
+        })
+    }
+
+    /// Уведомление на 80 % лимита и при исчерпании — по разу в день.
+    fn warn_limit(&mut self, today: &Spend) {
+        let Some(limit) = self.limit_usd() else {
+            return;
+        };
+        let level = limit_level(today, Some(limit));
+        let day = local_now().date();
+        let warned = self
+            .limit_warned
+            .filter(|(d, _)| *d == day)
+            .map_or(LimitLevel::Below, |(_, l)| l);
+        if level <= warned {
+            return;
+        }
+        self.limit_warned = Some((day, level));
+        let rub = self.config.llm.rub_per_usd;
+        let spent = format!(
+            "Сегодня {} из {}.",
+            money(today.usd, rub),
+            money(limit, rub)
+        );
+        let (title, body) = match level {
+            LimitLevel::Below => return,
+            LimitLevel::Near => (
+                "Нейросеть: потрачено 80 % дневного лимита",
+                format!("{spent} Дойдёт до лимита — до полуночи нейросеть не отвечает."),
+            ),
+            LimitLevel::Reached => (
+                "Нейросеть: дневной лимит исчерпан",
+                format!(
+                    "{spent} Вопросы нейросети и «сон» — после полуночи. Лимит меняется в \
+                     настройках Джарвиса."
+                ),
+            ),
+        };
+        tracing::info!(
+            ?level,
+            today_usd = today.usd,
+            limit_usd = limit,
+            "дневной лимит нейросети"
+        );
+        notify::notify(
+            self.toast_icon.clone(),
+            title.to_owned(),
+            body,
+            notify::LIMIT_TAG,
+            level == LimitLevel::Near,
+        );
     }
 
     /// Что сказать, если ответа нет.
@@ -2946,6 +3023,9 @@ impl Core {
     /// `Ok(false)` — разбирать нечего. `include_today` — и сегодняшний день
     /// («Разобрать сейчас»).
     fn start_sleep(&mut self, include_today: bool) -> Result<bool, String> {
+        if self.limit_reached() {
+            return Err("дневной лимит на нейросеть исчерпан".into());
+        }
         let config = &self.config.memory;
         let log = DayLog::open(&self.data_dir, config.encrypt);
         let task = SleepState::load(&self.data_dir)
@@ -3759,6 +3839,9 @@ fn failure_text(failure: &Failure) -> String {
         Failure::BadKey => "Сэр, сервер не принял ключ доступа к нейросети.".into(),
         Failure::Busy => "Сервер нейросети перегружен, сэр. Попробуйте чуть позже.".into(),
         Failure::Refused => "Боюсь, на это я не отвечу, сэр.".into(),
+        Failure::Limit => {
+            "Сэр, дневной лимит на нейросеть исчерпан. Продолжу после полуночи.".into()
+        }
         Failure::Offline => "Нет связи с сервером, сэр.".into(),
         Failure::Other(why) => format!("Не удалось, сэр ({why})."),
     }
@@ -3797,6 +3880,7 @@ fn spawn_brain(
     let options = BrainOptions {
         conversation: Duration::from_secs(u64::from(llm.memory_mins) * 60),
         ledger: Some(Ledger::open(data_dir, local_now())),
+        daily_limit_usd: daily_limit_usd(llm.daily_limit, llm.rub_per_usd),
         day_log: if memory {
             DayLog::open(data_dir, config.memory.encrypt)
         } else {
