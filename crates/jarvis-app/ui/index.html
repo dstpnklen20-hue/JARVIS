@@ -246,6 +246,8 @@
   }
   .field { width: 210px; }
   .field.num { width: 110px; }
+  /* Ключ: поле с кнопкой рядом — уже, чтобы подпись не сжималась в столбик. */
+  #set-key { width: 130px; }
   input[type=range] { width: 150px; accent-color: var(--c); }
   .val { width: 38px; text-align: right; color: var(--muted); }
   .switch { position: relative; width: 40px; height: 22px; flex: none; }
@@ -655,6 +657,10 @@
           <span class="switch"><input type="checkbox" id="set-llm"><i></i></span>
         </div>
         <div class="row">
+          <label>Модель<small>для ответов на вопросы; «сон» — своя, дешёвая</small></label>
+          <select id="set-model"></select>
+        </div>
+        <div class="row">
           <label>Ключ API<small id="key-status"></small></label>
           <input class="field" type="password" id="set-key" placeholder="sk-ant-…" autocomplete="off">
           <button class="btn" id="save-key">Сохранить</button>
@@ -666,6 +672,14 @@
         <div class="row">
           <label>Сообщать активное окно<small>заголовок уходит на сервер вместе с вопросом</small></label>
           <span class="switch"><input type="checkbox" id="set-share-window"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Сервер нейросети<small>посредник, адрес https://…; пусто — напрямую в Anthropic</small></label>
+          <input class="field" type="text" id="set-server" placeholder="напрямую в Anthropic" spellcheck="false">
+        </div>
+        <div class="row">
+          <label>Цены посредника<small>доля от цены Anthropic: 1 — как у Anthropic, 0.263 — в 3,8 раза дешевле</small></label>
+          <input class="field num" type="number" id="set-price" min="0.01" max="10" step="0.001">
         </div>
         <div class="row">
           <label>Курс рубля<small>₽ за доллар — расход в рублях; 0 — в долларах</small></label>
@@ -824,6 +838,8 @@ const jarvis = {
     if (data.commands) { commands = data.commands; renderCommands(); }
     if (data.settings) fillSettings(data.settings);
     if (data.note) $("save-note").textContent = data.note;
+    // Ключ после сохранения не показывается — итог пишется рядом с полем.
+    if (data.key_note) $("key-status").textContent = data.key_note;
     if ("restart" in data) $("restart").hidden = !data.restart;
     if (data.tab) showTab(data.tab);
     if (data.editor) editorReply(data.editor);
@@ -1250,7 +1266,10 @@ function fillSettings(s) {
   options($("set-threshold"), s.thresholds, s.threshold);
   $("set-greet").checked = s.greet;
   options($("set-startup-report"), s.startup_reports, s.startup_report);
+  options($("set-model"), s.models, s.model);
   $("set-share-window").checked = s.share_window;
+  $("set-server").value = s.server;
+  $("set-price").value = s.price_factor;
   $("set-rub").value = s.rub_per_usd;
   $("set-limit").value = s.daily_limit;
   limitHint();
@@ -1281,6 +1300,9 @@ $("save").addEventListener("click", () => send({
   greet: $("set-greet").checked,
   startup_report: $("set-startup-report").value,
   share_window: $("set-share-window").checked,
+  model: $("set-model").value,
+  server: $("set-server").value.trim(),
+  price_factor: Number($("set-price").value) || 1,
   rub_per_usd: Number($("set-rub").value) || 0,
   daily_limit: Number($("set-limit").value) || 0,
   voice_check: $("set-voice-check").checked,
@@ -1343,6 +1365,10 @@ if (native) {
       startup_reports: [{ value: "always", label: "Вслух — и «в норме», и неполадки" }, { value: "problems", label: "Вслух только неполадки" }, { value: "off", label: "Молча (уведомление)" }],
       startup_report: "always",
       share_window: false,
+      models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
+      model: "claude-sonnet-5",
+      server: "https://taynik.store/api/ai",
+      price_factor: 0.263,
       rub_per_usd: 95,
       daily_limit: 50,
       voice_check: true,

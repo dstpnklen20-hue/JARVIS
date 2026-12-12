@@ -62,9 +62,17 @@ pub struct Ledger {
     path: Option<PathBuf>,
     day: Date,
     today: Spend,
+    /// Доля от цены Anthropic (`[llm] price_factor`).
+    price_factor: f64,
 }
 
 impl Ledger {
+    /// Цены посредника: доля от цены Anthropic (`[llm] price_factor`).
+    pub fn with_price_factor(mut self, factor: f64) -> Self {
+        self.price_factor = factor;
+        self
+    }
+
     /// Открывает журнал в папке данных и считает итог за сегодня.
     /// Нечитаемый файл — не ошибка: итог с нуля, запись продолжится.
     pub fn open(dir: &Path, now: OffsetDateTime) -> Self {
@@ -73,6 +81,7 @@ impl Ledger {
             path: None,
             day: now.date(),
             today: Spend::default(),
+            price_factor: 1.0,
         };
         match File::open(&path) {
             Ok(file) => ledger.today = today_from(BufReader::new(file), now.date()),
@@ -90,12 +99,13 @@ impl Ledger {
             path: None,
             day: now.date(),
             today: Spend::default(),
+            price_factor: 1.0,
         }
     }
 
     /// Записывает ответ; возвращает его цену и итог за сегодня.
     pub fn record(&mut self, now: OffsetDateTime, model: &str, usage: &Usage) -> AnswerCost {
-        let usd = usage.cost_usd(model);
+        let usd = usage.cost_usd(model).map(|usd| usd * self.price_factor);
         self.roll(now);
         self.today.add(usage, usd);
         if let Some(path) = &self.path {
@@ -288,6 +298,17 @@ mod tests {
             cache_write: 0,
             cache_read,
         }
+    }
+
+    #[test]
+    fn price_factor_scales_the_cost_and_the_day_total() {
+        let now = datetime!(2026-12-12 12:00 +4);
+        let mut l = Ledger::in_memory(now).with_price_factor(0.25);
+        let cost = l.record(now, "claude-sonnet-5", &usage(1000, 1000, 0));
+        assert!((cost.usd.unwrap() - 0.003).abs() < 1e-9);
+        assert!((l.today(now).usd - 0.003).abs() < 1e-9);
+        // Неизвестная модель так и остаётся без цены.
+        assert_eq!(l.record(now, "gpt-9", &usage(1, 1, 0)).usd, None);
     }
 
     #[test]

@@ -366,7 +366,8 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
     };
 
     eprintln!("Проверяю связь с нейросетью (короткий платный вопрос, доли цента)…");
-    let mut ledger = Ledger::open(&crate::hearing::data_dir(root, config), local_now());
+    let mut ledger = Ledger::open(&crate::hearing::data_dir(root, config), local_now())
+        .with_price_factor(config.llm.price_factor);
     let main = ClaudeClient::with_url(
         key,
         jarvis_app::brain::claude_settings(llm),

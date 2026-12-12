@@ -75,10 +75,10 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
         tool_commands(&registry),
         BrainOptions {
             conversation: Duration::from_secs(60),
-            ledger: Some(jarvis_app::spend::Ledger::open(
-                &data_dir,
-                jarvis_app::brain::local_now(),
-            )),
+            ledger: Some(
+                jarvis_app::spend::Ledger::open(&data_dir, jarvis_app::brain::local_now())
+                    .with_price_factor(config.llm.price_factor),
+            ),
             daily_limit_usd: jarvis_app::spend::daily_limit_usd(
                 config.llm.daily_limit,
                 config.llm.rub_per_usd,

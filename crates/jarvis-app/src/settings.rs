@@ -10,8 +10,8 @@ use std::path::Path;
 
 use jarvis_core::Config;
 use jarvis_core::config::{
-    DAILY_LIMIT_RANGE, DEFAULT_FILE, FOLLOW_UP_SECS_RANGE, RUB_PER_USD_RANGE, STARTUP_REPORTS,
-    SYSTEM_DEFAULT_DEVICE, SpeakerThreshold, USER_FILE, VOLUME_RANGE, resolve,
+    DAILY_LIMIT_RANGE, DEFAULT_FILE, FOLLOW_UP_SECS_RANGE, PRICE_FACTOR_RANGE, RUB_PER_USD_RANGE,
+    STARTUP_REPORTS, SYSTEM_DEFAULT_DEVICE, SpeakerThreshold, USER_FILE, VOLUME_RANGE, resolve,
 };
 use jarvis_core::root::project_path;
 use serde::Deserialize;
@@ -40,6 +40,12 @@ pub struct SettingsForm {
     pub startup_report: String,
     /// Сообщать нейросети активное окно.
     pub share_window: bool,
+    /// Модель ответов (`[llm] model`).
+    pub model: String,
+    /// Сервер-посредник (`https://…`); пусто — напрямую в Anthropic.
+    pub server: String,
+    /// Цены посредника — доля от цены Anthropic.
+    pub price_factor: f64,
     /// Курс для показа расхода в рублях; 0 — в долларах.
     pub rub_per_usd: f64,
     /// Дневной лимит расхода (в деньгах показа); 0 — без лимита.
@@ -56,6 +62,28 @@ const STARTUP_REPORT_LABELS: [(&str, &str); 3] = [
     ("problems", "Вслух только неполадки"),
     ("off", "Молча (уведомление)"),
 ];
+
+/// Модель ответов: варианты для окна (id — как у Anthropic; так же их
+/// называют посредники с форматом Anthropic). Своя модель из конфига
+/// добавляется в список отдельно.
+const MODEL_LABELS: [(&str, &str); 4] = [
+    ("claude-sonnet-5-5", "Sonnet 5.5 (рекомендую)"),
+    ("claude-sonnet-5", "Sonnet 5 — прошлая"),
+    ("claude-opus-5-5", "Opus 5.5 — умнее, дороже"),
+    ("claude-haiku-5-5", "Haiku 5.5 — дешевле всех"),
+];
+
+/// Список моделей для окна: известные и текущая, если её там нет.
+fn model_options(current: &str) -> Vec<Value> {
+    let mut list: Vec<Value> = MODEL_LABELS
+        .iter()
+        .map(|(value, label)| json!({ "value": value, "label": label }))
+        .collect();
+    if !MODEL_LABELS.iter().any(|(value, _)| *value == current) {
+        list.push(json!({ "value": current, "label": current }));
+    }
+    list
+}
 
 /// Строгость проверки голоса: варианты для окна.
 const THRESHOLDS: [(&str, &str); 6] = [
@@ -172,6 +200,10 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
             .collect::<Vec<_>>(),
         "startup_report": config.general.startup_report,
         "share_window": config.llm.share_window,
+        "models": model_options(&config.llm.model),
+        "model": config.llm.model,
+        "server": config.llm.server,
+        "price_factor": config.llm.price_factor,
         "rub_per_usd": config.llm.rub_per_usd,
         "daily_limit": config.llm.daily_limit,
         "voice_check": config.speaker.verify,
@@ -216,6 +248,12 @@ pub fn save(
             "ожидание команды",
             &form.follow_up_secs.to_string(),
         ));
+    }
+    if !jarvis_core::config::valid_server(form.server.trim()) {
+        return Err(unknown("сервер нейросети", form.server.trim()));
+    }
+    if !PRICE_FACTOR_RANGE.contains(&form.price_factor) {
+        return Err(unknown("доля от цены", &form.price_factor.to_string()));
     }
     if !RUB_PER_USD_RANGE.contains(&form.rub_per_usd) {
         return Err(unknown("курс рубля", &form.rub_per_usd.to_string()));
@@ -344,9 +382,35 @@ fn apply(
         )?;
         changed.push("самопроверка");
     }
+    let model = form.model.trim();
+    if model != config.llm.model {
+        if !jarvis_core::config::is_claude_model(model) {
+            return Err(unknown("модель", model));
+        }
+        // «Думать только между инструментами» умеет одна модель — с другой
+        // конфиг не прочитался бы.
+        if config.llm.thinking == "between_tools" && !model.replace('.', "-").contains("sonnet-5-5")
+        {
+            return Err(unknown(
+                "модель (с thinking = between_tools — только Sonnet 5.5)",
+                model,
+            ));
+        }
+        set(&mut doc, "llm", "model", model.into())?;
+        changed.push("модель");
+    }
     if form.share_window != config.llm.share_window {
         set(&mut doc, "llm", "share_window", form.share_window.into())?;
         changed.push("активное окно для нейросети");
+    }
+    let server = form.server.trim().trim_end_matches('/');
+    if server != config.llm.server {
+        set(&mut doc, "llm", "server", server.into())?;
+        changed.push("сервер нейросети");
+    }
+    if differs(form.price_factor, config.llm.price_factor) {
+        set(&mut doc, "llm", "price_factor", form.price_factor.into())?;
+        changed.push("цены посредника");
     }
     if differs(form.rub_per_usd, config.llm.rub_per_usd) {
         set(&mut doc, "llm", "rub_per_usd", form.rub_per_usd.into())?;
@@ -471,6 +535,9 @@ mod tests {
             greet: config.general.greet_on_start,
             startup_report: config.general.startup_report.clone(),
             share_window: config.llm.share_window,
+            model: config.llm.model.clone(),
+            server: config.llm.server.clone(),
+            price_factor: config.llm.price_factor,
             rub_per_usd: config.llm.rub_per_usd,
             daily_limit: config.llm.daily_limit,
             voice_check: config.speaker.verify,
@@ -538,6 +605,38 @@ mod tests {
         assert!((new.llm.daily_limit - 50.0).abs() < 1e-9);
         // Целое число в TOML — тоже число с точкой: конфиг читается.
         assert!(text.contains("daily_limit = 50.0"), "{text}");
+    }
+
+    #[test]
+    fn model_is_written_and_checked() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.model = "claude-opus-5-5".into();
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["модель"]);
+        assert_eq!(config(&text).llm.model, "claude-opus-5-5");
+        f.model = "gpt-6-luna".into();
+        assert!(apply(USER, &cfg, &f).is_err());
+        // Своя модель из конфига остаётся в списке окна.
+        let list = model_options("anthropic/claude-sonnet-5.5");
+        assert_eq!(list.len(), MODEL_LABELS.len() + 1);
+        assert_eq!(model_options("claude-sonnet-5-5").len(), MODEL_LABELS.len());
+    }
+
+    #[test]
+    fn server_and_price_factor_are_written() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.server = " https://taynik.store/api/ai/ ".into();
+        f.price_factor = 0.263;
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["сервер нейросети", "цены посредника"]);
+        let new = config(&text);
+        assert_eq!(new.llm.server, "https://taynik.store/api/ai");
+        assert!((new.llm.price_factor - 0.263).abs() < 1e-9);
+        // Проверка значений — в save(), до записи: правила те же, что у конфига.
+        assert!(!jarvis_core::config::valid_server("http://example.com"));
+        assert!(!PRICE_FACTOR_RANGE.contains(&0.0));
     }
 
     const USER: &str = "# Ваши настройки\n[voice]\npack = \"jarvis\"   # голос из фильма\n\n[llm]\nenabled = true    # мой ключ\n";

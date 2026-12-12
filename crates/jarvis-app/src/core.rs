@@ -3992,7 +3992,7 @@ fn spawn_brain(
     tracing::info!(model = %llm.model, effort = %llm.effort, server = %llm.server, "нейросеть включена");
     let options = BrainOptions {
         conversation: Duration::from_secs(u64::from(llm.memory_mins) * 60),
-        ledger: Some(Ledger::open(data_dir, local_now())),
+        ledger: Some(Ledger::open(data_dir, local_now()).with_price_factor(llm.price_factor)),
         daily_limit_usd: daily_limit_usd(llm.daily_limit, llm.rub_per_usd),
         day_log: if memory {
             DayLog::open(data_dir, config.memory.encrypt)

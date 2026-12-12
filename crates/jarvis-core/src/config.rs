@@ -237,6 +237,9 @@ pub struct Llm {
     pub share_window: bool,
     /// Курс для показа расхода в рублях; 0 — показывать в долларах.
     pub rub_per_usd: f64,
+    /// Поправка на цены посредника: доля от цены Anthropic (0.263 — в 3,8
+    /// раза дешевле). Расход, счётчик и лимит — в деньгах посредника.
+    pub price_factor: f64,
     /// Дневной лимит расхода — в тех же деньгах, что показывает окно (рубли
     /// при заданном курсе, иначе доллары); 0 — без лимита.
     pub daily_limit: f64,
@@ -271,6 +274,15 @@ pub const LLM_THINKING: [&str; 2] = ["adaptive", "between_tools"];
 pub const LLM_AUTH: [&str; 2] = ["api_key", "bearer"];
 pub const RUB_PER_USD_RANGE: std::ops::RangeInclusive<f64> = 0.0..=10_000.0;
 pub const DAILY_LIMIT_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1_000_000.0;
+pub const PRICE_FACTOR_RANGE: std::ops::RangeInclusive<f64> = 0.01..=10.0;
+
+/// Адрес посредника: пусто (напрямую в Anthropic) или `https://сервер`.
+pub fn valid_server(server: &str) -> bool {
+    server.is_empty()
+        || (server.starts_with("https://")
+            && server.len() > "https://".len()
+            && !server.contains(char::is_whitespace))
+}
 pub const LLM_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 256..=8192;
 pub const LLM_MEMORY_MINS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
 pub const LLM_MIN_WORDS_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
@@ -565,10 +577,7 @@ impl Config {
             out_of_range(self.llm.window_secs, &LLM_WINDOW_SECS_RANGE),
         );
         check(
-            self.llm.server.is_empty()
-                || (self.llm.server.starts_with("https://")
-                    && self.llm.server.len() > "https://".len()
-                    && !self.llm.server.contains(char::is_whitespace)),
+            valid_server(&self.llm.server),
             "llm.server",
             format!(
                 "«{}» — адрес вида https://сервер или пусто (напрямую в Anthropic)",
@@ -601,6 +610,14 @@ impl Config {
             format!(
                 "{} — курс рубля к доллару (0 — показывать в долларах)",
                 self.llm.rub_per_usd
+            ),
+        );
+        check(
+            PRICE_FACTOR_RANGE.contains(&self.llm.price_factor),
+            "llm.price_factor",
+            format!(
+                "{} — доля от цены Anthropic, 0.01–10 (1 — цены Anthropic)",
+                self.llm.price_factor
             ),
         );
         check(
@@ -678,7 +695,7 @@ impl Config {
 
 /// Id модели Claude: `claude-sonnet-5-5` или имя у посредника —
 /// `anthropic/claude-sonnet-5.5`, `~anthropic/claude-haiku-latest`.
-fn is_claude_model(model: &str) -> bool {
+pub fn is_claude_model(model: &str) -> bool {
     let model = model.trim();
     let name = model.rsplit('/').next().unwrap_or(model);
     !model.is_empty()

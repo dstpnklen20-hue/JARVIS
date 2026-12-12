@@ -289,7 +289,7 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                     PageMsg::Autostart { on } => tray.set_autostart(autostart::set(on)),
                     PageMsg::ApiKey { key } => {
                         let note = save_api_key(&key);
-                        w.update(&json!({ "note": note, "status": { "ai": crate::main_window::ai_status(&window_config, model.llm_spend.as_deref()) } }));
+                        w.update(&json!({ "key_note": note, "status": { "ai": crate::main_window::ai_status(&window_config, model.llm_spend.as_deref()) } }));
                     }
                     PageMsg::Commands => {
                         let _ = core_tx.send(CoreMsg::WindowCommands);
@@ -549,16 +549,16 @@ fn save_api_key(key: &str) -> String {
     let key = key.trim();
     if !jarvis_llm::secrets::looks_like_key(key) && !jarvis_llm::secrets::looks_like_server_key(key)
     {
-        return "Это не похоже на ключ: только латиница, цифры и знаки, без пробелов".into();
+        return "✗ не похоже на ключ — не сохранён".into();
     }
     match jarvis_llm::secrets::save_api_key(key) {
         Ok(()) => {
             tracing::info!("ключ API сохранён из окна");
-            "Ключ сохранён в Диспетчере учётных данных Windows".into()
+            "✓ сохранён в Windows".into()
         }
         Err(e) => {
             tracing::error!(error = %jarvis_core::error_chain(&e), "ключ API не сохранился");
-            "Ключ не сохранился — подробности в логе".into()
+            "✗ не сохранился — см. лог".into()
         }
     }
 }
