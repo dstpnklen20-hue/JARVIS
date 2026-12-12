@@ -51,6 +51,10 @@ pub struct Config {
     pub memory: Memory,
     pub logging: Logging,
     pub paths: Paths,
+    /// Каталог моделей посредника (`config/models.toml`) — не раздел
+    /// конфига, читается рядом с ним.
+    #[serde(skip)]
+    pub catalog: crate::catalog::Catalog,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -229,6 +233,9 @@ pub struct Llm {
     pub window_secs: u32,
     /// Сервер-посредник (`https://…`) вместо Anthropic; пусто — напрямую.
     pub server: String,
+    /// Адрес посредника для моделей формата OpenAI (`https://сервер/v1`):
+    /// к нему добавляется `/chat/completions`; пусто — такие модели недоступны.
+    pub openai_server: String,
     /// Как передавать ключ: `api_key` (заголовок x-api-key) или `bearer`
     /// (Authorization: Bearer — как ANTHROPIC_AUTH_TOKEN у Claude Code).
     pub auth: String,
@@ -345,6 +352,8 @@ pub enum ConfigError {
     NotATable { path: PathBuf, key: String },
     #[error("неверные значения в конфиге:\n{}", list(.0))]
     Invalid(Vec<Problem>),
+    #[error("каталог моделей не прочитан")]
+    Catalog(#[source] Box<crate::catalog::CatalogError>),
 }
 
 fn list(problems: &[Problem]) -> String {
@@ -371,10 +380,13 @@ impl Config {
                 });
             }
         };
-        Self::from_sources(
+        let mut config = Self::from_sources(
             (&default_path, &default_text),
             user_text.as_deref().map(|text| (user_path.as_path(), text)),
-        )
+        )?;
+        config.catalog =
+            crate::catalog::Catalog::load(root).map_err(|e| ConfigError::Catalog(Box::new(e)))?;
+        Ok(config)
     }
 
     /// Собирает конфиг из текстов файлов. Пути нужны только для сообщений.
@@ -525,11 +537,20 @@ impl Config {
             );
         }
         check(
-            is_claude_model(&self.llm.model),
+            valid_model_id(&self.llm.model),
             "llm.model",
             format!(
-                "«{}» — нужен id модели Claude, например claude-sonnet-5-5                  (у OpenRouter — anthropic/claude-sonnet-5.5)",
-                self.llm.model
+                "«{}» — id модели без пробелов: claude-sonnet-5-5 или модель из {}",
+                self.llm.model,
+                crate::catalog::CATALOG_FILE
+            ),
+        );
+        check(
+            valid_server(&self.llm.openai_server),
+            "llm.openai_server",
+            format!(
+                "«{}» — адрес вида https://сервер/v1 или пусто",
+                self.llm.openai_server
             ),
         );
         check(
@@ -701,6 +722,12 @@ pub fn is_claude_model(model: &str) -> bool {
     !model.is_empty()
         && !model.contains(char::is_whitespace)
         && name.to_ascii_lowercase().starts_with("claude-")
+}
+
+/// Id модели: непустой, без пробелов. Есть ли такая модель — скажет
+/// сервер (`jarvis --check`): посредники называют модели по-своему.
+pub fn valid_model_id(model: &str) -> bool {
+    !model.trim().is_empty() && !model.trim().contains(char::is_whitespace)
 }
 
 fn out_of_range<T: fmt::Display>(value: T, range: &std::ops::RangeInclusive<T>) -> String {
@@ -948,11 +975,14 @@ mod tests {
     }
 
     #[test]
-    fn llm_model_accepts_intermediary_names() {
+    fn llm_model_accepts_ids_without_spaces() {
         for model in [
             "claude-sonnet-5-5",
             "anthropic/claude-sonnet-5.5",
             "~anthropic/claude-haiku-latest",
+            // Модели каталога (формат OpenAI) — есть ли такая, скажет сервер.
+            "deepseek-v4.1-flash",
+            "gpt-6-luna",
         ] {
             let config = load(Some(&format!(
                 "[llm]
@@ -961,7 +991,7 @@ model = \"{model}\"
             )));
             assert!(config.is_ok(), "{model}: {config:?}");
         }
-        for model in ["gpt-9", "openai/gpt-9", "claude sonnet", ""] {
+        for model in ["claude sonnet", "", "   "] {
             let err = load(Some(&format!(
                 "[llm]
 model = \"{model}\"

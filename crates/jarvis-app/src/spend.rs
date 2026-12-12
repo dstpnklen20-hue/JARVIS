@@ -64,6 +64,8 @@ pub struct Ledger {
     today: Spend,
     /// Доля от цены Anthropic (`[llm] price_factor`).
     price_factor: f64,
+    /// Цены посредника из каталога моделей — без поправки.
+    prices: std::collections::HashMap<String, jarvis_llm::usage::Price>,
 }
 
 impl Ledger {
@@ -71,6 +73,29 @@ impl Ledger {
     pub fn with_price_factor(mut self, factor: f64) -> Self {
         self.price_factor = factor;
         self
+    }
+
+    /// Цены моделей из каталога посредника (`config/models.toml`): для них
+    /// поправка `price_factor` не нужна — это уже его цены.
+    pub fn with_catalog(mut self, catalog: &jarvis_core::catalog::Catalog) -> Self {
+        for m in &catalog.models {
+            self.prices.insert(
+                m.id.clone(),
+                jarvis_llm::usage::Price {
+                    input: m.input,
+                    output: m.output,
+                    cache_write: m.input * 1.25,
+                    cache_read: m.cache_read,
+                },
+            );
+        }
+        self
+    }
+
+    /// Настройки цен из конфига: поправка и каталог.
+    pub fn priced_by(self, config: &jarvis_core::Config) -> Self {
+        self.with_price_factor(config.llm.price_factor)
+            .with_catalog(&config.catalog)
     }
 
     /// Открывает журнал в папке данных и считает итог за сегодня.
@@ -82,6 +107,7 @@ impl Ledger {
             day: now.date(),
             today: Spend::default(),
             price_factor: 1.0,
+            prices: Default::default(),
         };
         match File::open(&path) {
             Ok(file) => ledger.today = today_from(BufReader::new(file), now.date()),
@@ -100,12 +126,16 @@ impl Ledger {
             day: now.date(),
             today: Spend::default(),
             price_factor: 1.0,
+            prices: Default::default(),
         }
     }
 
     /// Записывает ответ; возвращает его цену и итог за сегодня.
     pub fn record(&mut self, now: OffsetDateTime, model: &str, usage: &Usage) -> AnswerCost {
-        let usd = usage.cost_usd(model).map(|usd| usd * self.price_factor);
+        let usd = match self.prices.get(model.trim()) {
+            Some(price) => Some(usage.cost_at(price)),
+            None => usage.cost_usd(model).map(|usd| usd * self.price_factor),
+        };
         self.roll(now);
         self.today.add(usage, usd);
         if let Some(path) = &self.path {
@@ -309,6 +339,30 @@ mod tests {
         assert!((l.today(now).usd - 0.003).abs() < 1e-9);
         // Неизвестная модель так и остаётся без цены.
         assert_eq!(l.record(now, "gpt-9", &usage(1, 1, 0)).usd, None);
+    }
+
+    #[test]
+    fn catalog_prices_go_without_the_factor() {
+        let catalog = jarvis_core::catalog::Catalog::parse(
+            "[[model]]\nid = \"deepseek-v4.1-flash\"\nname = \"D\"\nformat = \"openai\"\ninput = 0.015\noutput = 0.06\ncache_read = 0.003\n",
+        )
+        .unwrap();
+        let now = datetime!(2026-12-13 12:00 +4);
+        let mut l = Ledger::in_memory(now)
+            .with_price_factor(0.25)
+            .with_catalog(&catalog);
+        // 1 млн входа, 1 млн выхода, 1 млн из кэша — цены каталога как есть.
+        let big = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_write: 0,
+            cache_read: 1_000_000,
+        };
+        let cost = l.record(now, "deepseek-v4.1-flash", &big);
+        assert!((cost.usd.unwrap() - 0.078).abs() < 1e-9, "{:?}", cost.usd);
+        // Claude — по-прежнему цена Anthropic × поправка.
+        let cost = l.record(now, "claude-sonnet-5", &usage(1000, 1000, 0));
+        assert!((cost.usd.unwrap() - 0.003).abs() < 1e-9);
     }
 
     #[test]

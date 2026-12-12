@@ -1,6 +1,7 @@
 //! LLM-мозг Джарвиса (раздел 8 ТЗ): свободные вопросы голосом.
 //!
-//! - Движок за трейтом [`LanguageModel`]; основной — Claude ([`claude`]).
+//! - Движок за трейтом [`LanguageModel`]: Claude ([`claude`]) или модели
+//!   других компаний через посредника в формате OpenAI ([`openai`]).
 //! - Ответ приходит потоком и режется на предложения ([`sentences`]) —
 //!   первое звучит, пока остальные ещё пишутся.
 //! - Команды Джарвиса — инструмент модели ([`tools`]); выполняет их ядро
@@ -14,6 +15,7 @@ use serde_json::Value;
 
 pub mod claude;
 pub mod conversation;
+pub mod openai;
 pub mod secrets;
 pub mod sentences;
 pub mod sse;
@@ -71,6 +73,8 @@ pub enum LlmError {
     Read(#[source] std::io::Error),
     #[error("хранилище ключей недоступно")]
     Keyring(#[source] keyring::Error),
+    #[error("для модели {model} не задан адрес сервера формата OpenAI ([llm] openai_server)")]
+    NoOpenAiServer { model: String },
     #[error("прервано")]
     Cancelled,
 }

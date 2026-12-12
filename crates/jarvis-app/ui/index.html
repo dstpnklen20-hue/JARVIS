@@ -678,7 +678,11 @@
           <input class="field" type="text" id="set-server" placeholder="напрямую в Anthropic" spellcheck="false">
         </div>
         <div class="row">
-          <label>Цены посредника<small>доля от цены Anthropic: 1 — как у Anthropic, 0.263 — в 3,8 раза дешевле</small></label>
+          <label>Сервер других моделей<small>DeepSeek, GPT, Gemini…: адрес https://…/v1; пусто — только Claude</small></label>
+          <input class="field" type="text" id="set-openai-server" placeholder="только Claude" spellcheck="false">
+        </div>
+        <div class="row">
+          <label>Цены посредника<small>для Claude: доля от цены Anthropic (0.263 — в 3,8 раза дешевле); у других моделей — цены из каталога</small></label>
           <input class="field num" type="number" id="set-price" min="0.01" max="10" step="0.001">
         </div>
         <div class="row">
@@ -1269,6 +1273,7 @@ function fillSettings(s) {
   options($("set-model"), s.models, s.model);
   $("set-share-window").checked = s.share_window;
   $("set-server").value = s.server;
+  $("set-openai-server").value = s.openai_server;
   $("set-price").value = s.price_factor;
   $("set-rub").value = s.rub_per_usd;
   $("set-limit").value = s.daily_limit;
@@ -1302,6 +1307,7 @@ $("save").addEventListener("click", () => send({
   share_window: $("set-share-window").checked,
   model: $("set-model").value,
   server: $("set-server").value.trim(),
+  openai_server: $("set-openai-server").value.trim(),
   price_factor: Number($("set-price").value) || 1,
   rub_per_usd: Number($("set-rub").value) || 0,
   daily_limit: Number($("set-limit").value) || 0,
@@ -1368,6 +1374,7 @@ if (native) {
       models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
       model: "claude-sonnet-5",
       server: "https://taynik.store/api/ai",
+      openai_server: "https://taynik.store/v1",
       price_factor: 0.263,
       rub_per_usd: 95,
       daily_limit: 50,

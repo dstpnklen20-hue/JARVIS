@@ -44,6 +44,8 @@ pub struct SettingsForm {
     pub model: String,
     /// Сервер-посредник (`https://…`); пусто — напрямую в Anthropic.
     pub server: String,
+    /// Адрес посредника для моделей формата OpenAI (`https://…/v1`).
+    pub openai_server: String,
     /// Цены посредника — доля от цены Anthropic.
     pub price_factor: f64,
     /// Курс для показа расхода в рублях; 0 — в долларах.
@@ -73,13 +75,22 @@ const MODEL_LABELS: [(&str, &str); 4] = [
     ("claude-haiku-5-5", "Haiku 5.5 — дешевле всех"),
 ];
 
-/// Список моделей для окна: известные и текущая, если её там нет.
-fn model_options(current: &str) -> Vec<Value> {
+/// Список моделей для окна: Claude, модели каталога посредника и текущая,
+/// если её нет ни там, ни там.
+fn model_options(current: &str, catalog: &jarvis_core::catalog::Catalog) -> Vec<Value> {
     let mut list: Vec<Value> = MODEL_LABELS
         .iter()
         .map(|(value, label)| json!({ "value": value, "label": label }))
         .collect();
-    if !MODEL_LABELS.iter().any(|(value, _)| *value == current) {
+    for m in &catalog.models {
+        let label = if m.note.is_empty() {
+            m.name.clone()
+        } else {
+            format!("{} — {}", m.name, m.note)
+        };
+        list.push(json!({ "value": m.id, "label": label }));
+    }
+    if !list.iter().any(|item| item["value"] == current) {
         list.push(json!({ "value": current, "label": current }));
     }
     list
@@ -200,7 +211,8 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
             .collect::<Vec<_>>(),
         "startup_report": config.general.startup_report,
         "share_window": config.llm.share_window,
-        "models": model_options(&config.llm.model),
+        "models": model_options(&config.llm.model, &config.catalog),
+        "openai_server": config.llm.openai_server,
         "model": config.llm.model,
         "server": config.llm.server,
         "price_factor": config.llm.price_factor,
@@ -251,6 +263,18 @@ pub fn save(
     }
     if !jarvis_core::config::valid_server(form.server.trim()) {
         return Err(unknown("сервер нейросети", form.server.trim()));
+    }
+    if !jarvis_core::config::valid_server(form.openai_server.trim()) {
+        return Err(unknown("сервер других моделей", form.openai_server.trim()));
+    }
+    // Модель формата OpenAI без адреса для неё — не отвечала бы.
+    let openai_model =
+        config.catalog.format_of(form.model.trim()) == jarvis_core::catalog::Format::Openai;
+    if openai_model && form.openai_server.trim().is_empty() {
+        return Err(unknown(
+            "сервер других моделей (нужен для выбранной модели)",
+            "пусто",
+        ));
     }
     if !PRICE_FACTOR_RANGE.contains(&form.price_factor) {
         return Err(unknown("доля от цены", &form.price_factor.to_string()));
@@ -384,7 +408,8 @@ fn apply(
     }
     let model = form.model.trim();
     if model != config.llm.model {
-        if !jarvis_core::config::is_claude_model(model) {
+        // Claude — или модель из каталога посредника.
+        if !jarvis_core::config::is_claude_model(model) && config.catalog.get(model).is_none() {
             return Err(unknown("модель", model));
         }
         // «Думать только между инструментами» умеет одна модель — с другой
@@ -402,6 +427,11 @@ fn apply(
     if form.share_window != config.llm.share_window {
         set(&mut doc, "llm", "share_window", form.share_window.into())?;
         changed.push("активное окно для нейросети");
+    }
+    let openai_server = form.openai_server.trim().trim_end_matches('/');
+    if openai_server != config.llm.openai_server {
+        set(&mut doc, "llm", "openai_server", openai_server.into())?;
+        changed.push("сервер других моделей");
     }
     let server = form.server.trim().trim_end_matches('/');
     if server != config.llm.server {
@@ -537,6 +567,7 @@ mod tests {
             share_window: config.llm.share_window,
             model: config.llm.model.clone(),
             server: config.llm.server.clone(),
+            openai_server: config.llm.openai_server.clone(),
             price_factor: config.llm.price_factor,
             rub_per_usd: config.llm.rub_per_usd,
             daily_limit: config.llm.daily_limit,
@@ -618,9 +649,31 @@ mod tests {
         f.model = "gpt-6-luna".into();
         assert!(apply(USER, &cfg, &f).is_err());
         // Своя модель из конфига остаётся в списке окна.
-        let list = model_options("anthropic/claude-sonnet-5.5");
+        let empty = jarvis_core::catalog::Catalog::default();
+        let list = model_options("anthropic/claude-sonnet-5.5", &empty);
         assert_eq!(list.len(), MODEL_LABELS.len() + 1);
-        assert_eq!(model_options("claude-sonnet-5-5").len(), MODEL_LABELS.len());
+        assert_eq!(
+            model_options("claude-sonnet-5-5", &empty).len(),
+            MODEL_LABELS.len()
+        );
+        // Модели каталога — в списке; выбрать можно.
+        let mut with_catalog = cfg.clone();
+        with_catalog.catalog = jarvis_core::catalog::Catalog::parse(
+            "[[model]]\nid = \"deepseek-v4.1-flash\"\nname = \"DeepSeek V4.1 Flash\"\nformat = \"openai\"\ninput = 0.015\noutput = 0.06\nnote = \"дёшево\"\n",
+        )
+        .unwrap();
+        let list = model_options("claude-sonnet-5-5", &with_catalog.catalog);
+        assert_eq!(
+            list.last().unwrap()["label"],
+            "DeepSeek V4.1 Flash — дёшево"
+        );
+        f.model = "deepseek-v4.1-flash".into();
+        f.openai_server = "https://taynik.store/v1".into();
+        let (text, changed) = apply(USER, &with_catalog, &f).unwrap();
+        assert_eq!(changed, ["модель", "сервер других моделей"]);
+        let new = config(&text);
+        assert_eq!(new.llm.model, "deepseek-v4.1-flash");
+        assert_eq!(new.llm.openai_server, "https://taynik.store/v1");
     }
 
     #[test]

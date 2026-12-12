@@ -119,9 +119,10 @@ dialog_idle_mins = 10
 # Тони Старк?»). Нужен интернет и ключ API Anthropic: jarvis --set-api-key
 # (ключ хранится в Диспетчере учётных данных Windows, не в файлах).
 enabled = false
-# Модель Claude: claude-sonnet-5-5 (быстро и умно), claude-opus-5-5 (умнее,
-# медленнее и дороже), claude-haiku-5-5 (быстрее и дешевле всех). У посредника —
-# его имя: OpenRouter — "anthropic/claude-sonnet-5.5".
+# Модель: Claude — claude-sonnet-5-5 (быстро и умно), claude-opus-5-5 (умнее,
+# медленнее и дороже), claude-haiku-5-5 (быстрее и дешевле всех); у посредника —
+# его имя (OpenRouter — "anthropic/claude-sonnet-5.5"). Другие модели — id из
+# config/models.toml (нужен openai_server ниже).
 model = "claude-sonnet-5-5"
 # Усилие: low (быстрый ответ — для голоса), medium, high.
 effort = "low"
@@ -144,6 +145,10 @@ window_secs = 20
 # ANTHROPIC_BASE_URL), например "https://openrouter.ai/api" (без /v1); пусто — напрямую.
 # Посредник видит все вопросы и ответы.
 server = ""
+# Адрес посредника для моделей не от Anthropic (DeepSeek, GPT, Gemini…) — формат
+# OpenAI Chat Completions, вместе с /v1: "https://taynik.store/v1". Какие модели
+# есть и сколько стоят — config/models.toml. Пусто — только модели Claude.
+openai_server = ""
 # Как передавать ключ: api_key (как ANTHROPIC_API_KEY) или bearer (как
 # ANTHROPIC_AUTH_TOKEN).
 auth = "api_key"

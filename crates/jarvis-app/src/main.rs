@@ -57,6 +57,11 @@ struct Cli {
     #[arg(long, value_name = "TEXT")]
     ask: Option<String>,
 
+    /// Модель для --ask вместо [llm] model: Claude или id из config/models.toml
+    /// (например deepseek-v4.1-flash).
+    #[arg(long, value_name = "ID", requires = "ask")]
+    model: Option<String>,
+
     /// Разобрать журнал разговоров сейчас («сон» долгой памяти), включая
     /// сегодняшний день, и показать, что в памяти. Джарвис должен быть
     /// остановлен (jarvis --stop).
@@ -195,7 +200,7 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
         return record::run(&config, path, cli.seconds);
     }
     if let Some(question) = &cli.ask {
-        return ask::run(&root, &config, question);
+        return ask::run(&root, &config, question, cli.model.as_deref());
     }
     if cli.sleep {
         return sleep_cli::run(&root, &config);

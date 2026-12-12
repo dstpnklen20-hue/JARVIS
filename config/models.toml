@@ -1,0 +1,283 @@
+# Каталог моделей посредника: формат запросов и цены ($ за миллион токенов).
+#
+# Модели Claude здесь не нужны: они идут в формате Anthropic по адресу [llm] server,
+# цены — Anthropic с поправкой [llm] price_factor. Модели отсюда (format = "openai")
+# идут в формате OpenAI Chat Completions по адресу [llm] openai_server.
+#
+# Цены — посредника «Тайник» (taynik.store), сняты со страницы «Модели и цены»
+# 2026-12-13. Сменили посредника или цены — поправьте здесь. Картинки и видео
+# Джарвис не заказывает — их здесь нет.
+#
+# Поля: id — имя модели у посредника; name — для людей; format — "openai" или
+# "anthropic"; input / output / cache_read — вход, выход, чтение из кэша;
+# note — для чего модель (по описанию и цене, не по проверке).
+
+[[model]]
+id = "gpt-6-luna"
+name = "GPT 6 Luna"
+format = "openai"
+input = 0.025
+output = 0.10
+cache_read = 0.0125
+note = "OpenAI, дешёвая"
+
+[[model]]
+id = "gpt-5.6-luna"
+name = "GPT 5.6 Luna"
+format = "openai"
+input = 0.028
+output = 0.10
+cache_read = 0.014
+note = "OpenAI, дешёвая, прошлая версия"
+
+[[model]]
+id = "gpt-6-sol"
+name = "GPT 6 Sol"
+format = "openai"
+input = 0.20
+output = 0.99
+cache_read = 0.10
+note = "OpenAI"
+
+[[model]]
+id = "gpt-6.1-sol"
+name = "GPT 6.1 Sol"
+format = "openai"
+input = 0.50
+output = 1.00
+cache_read = 0.25
+note = "OpenAI"
+
+[[model]]
+id = "gpt-5.6-terra"
+name = "GPT 5.6 Terra"
+format = "openai"
+input = 0.30
+output = 0.50
+cache_read = 0.15
+note = "OpenAI"
+
+[[model]]
+id = "gpt-6-astra"
+name = "GPT 6 Astra"
+format = "openai"
+input = 2.00
+output = 4.00
+cache_read = 1.00
+note = "OpenAI, дорогая"
+
+[[model]]
+id = "gpt-5.6-sol"
+name = "GPT 5.6 Sol"
+format = "openai"
+input = 2.00
+output = 8.00
+cache_read = 1.00
+note = "OpenAI, дорогая"
+
+[[model]]
+id = "deepseek-v4.1-flash"
+name = "DeepSeek V4.1 Flash"
+format = "openai"
+input = 0.015
+output = 0.06
+cache_read = 0.003
+note = "DeepSeek, очень дешёвая"
+
+[[model]]
+id = "deepseek-v4-flash"
+name = "DeepSeek V4 Flash"
+format = "openai"
+input = 0.0257
+output = 0.049
+cache_read = 0.0051
+note = "DeepSeek, очень дешёвая"
+
+[[model]]
+id = "deepseek-v4-pro"
+name = "DeepSeek V4 Pro"
+format = "openai"
+input = 0.09
+output = 0.27
+cache_read = 0.018
+note = "DeepSeek"
+
+[[model]]
+id = "gemini-3.8-flash"
+name = "Gemini 3.8 Flash"
+format = "openai"
+input = 0.075
+output = 0.75
+cache_read = 0.0262
+note = "Google; через Тайник не видит команды Джарвиса (проверено 2026-12-13)"
+
+[[model]]
+id = "gemini-3.1-pro"
+name = "Gemini 3.1 Pro"
+format = "openai"
+input = 0.20
+output = 1.20
+cache_read = 0.07
+note = "Google"
+
+[[model]]
+id = "gemini-4-argon"
+name = "Gemini 4 Argon"
+format = "openai"
+input = 0.99
+output = 4.99
+cache_read = 0.346
+note = "Google, дорогая"
+
+[[model]]
+id = "grok-4.7"
+name = "Grok 4.7"
+format = "openai"
+input = 0.20
+output = 0.60
+cache_read = 0.07
+note = "xAI"
+
+[[model]]
+id = "grok-4.6"
+name = "Grok 4.6"
+format = "openai"
+input = 0.20
+output = 0.60
+cache_read = 0.07
+note = "xAI"
+
+[[model]]
+id = "grok-4.5"
+name = "Grok 4.5"
+format = "openai"
+input = 0.20
+output = 0.60
+cache_read = 0.07
+note = "xAI"
+
+[[model]]
+id = "qwen3.8-flash"
+name = "Qwen 3.8 Flash"
+format = "openai"
+input = 0.0393
+output = 0.05
+cache_read = 0.0138
+note = "Alibaba, дешёвая"
+
+[[model]]
+id = "qwen3.8-max"
+name = "Qwen 3.8 Max"
+format = "openai"
+input = 0.20
+output = 0.60
+cache_read = 0.07
+note = "Alibaba"
+
+[[model]]
+id = "glm-5.3-flash"
+name = "GLM 5.3 Flash"
+format = "openai"
+input = 0.012
+output = 0.038
+cache_read = 0.0042
+note = "Zhipu, очень дешёвая"
+
+[[model]]
+id = "glm-5.3"
+name = "GLM 5.3"
+format = "openai"
+input = 0.056
+output = 0.14
+cache_read = 0.0196
+note = "Zhipu"
+
+[[model]]
+id = "glm-5.2"
+name = "GLM 5.2"
+format = "openai"
+input = 0.062
+output = 0.24
+cache_read = 0.0217
+note = "Zhipu"
+
+[[model]]
+id = "glm-5-turbo"
+name = "GLM 5 Turbo"
+format = "openai"
+input = 0.12
+output = 0.40
+cache_read = 0.042
+note = "Zhipu"
+
+[[model]]
+id = "kimi-k3"
+name = "Kimi K3"
+format = "openai"
+input = 0.18
+output = 0.90
+cache_read = 0.063
+note = "Moonshot"
+
+[[model]]
+id = "kimi-k3.1-pro"
+name = "Kimi K3.1 Pro"
+format = "openai"
+input = 0.18
+output = 0.90
+cache_read = 0.063
+note = "Moonshot"
+
+[[model]]
+id = "kimi-k2.7-code"
+name = "Kimi K2.7 Code"
+format = "openai"
+input = 0.06
+output = 0.06
+cache_read = 0.021
+note = "Moonshot, для кода"
+
+[[model]]
+id = "minimax-m3"
+name = "MiniMax M3"
+format = "openai"
+input = 0.023
+output = 0.096
+cache_read = 0.008
+note = "MiniMax, дешёвая"
+
+[[model]]
+id = "minimax-m3.1-flash"
+name = "MiniMax M3.1 Flash"
+format = "openai"
+input = 0.0168
+output = 0.03
+cache_read = 0.0059
+note = "MiniMax, очень дешёвая"
+
+[[model]]
+id = "hy4-preview"
+name = "Tencent HY4 Preview"
+format = "openai"
+input = 0.0417
+output = 0.12
+cache_read = 0.0146
+note = "Tencent"
+
+[[model]]
+id = "mimo-v2.6-flash"
+name = "MiMo V2.6 Flash"
+format = "openai"
+input = 0.014
+output = 0.014
+cache_read = 0.0049
+note = "Xiaomi, очень дешёвая"
+
+[[model]]
+id = "mimo-v2.6-pro"
+name = "MiMo V2.6 Pro"
+format = "openai"
+input = 0.0435
+output = 0.0435
+cache_read = 0.0152
+note = "Xiaomi"

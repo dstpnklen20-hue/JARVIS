@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use jarvis_app::answer::SpeechQueue;
-use jarvis_app::brain::{Brain, BrainEvent, BrainOptions, ModelFactory, tool_commands};
+use jarvis_app::brain::{
+    Brain, BrainEvent, BrainOptions, ModelFactory, ModelTarget, tool_commands,
+};
 use jarvis_app::memory::{DayLog, Memory};
 use jarvis_audio::pack::VoicePack;
 use jarvis_audio::player::Player;
@@ -23,24 +25,36 @@ use jarvis_audio::tts::{PiperTts, SynthParams, TextToSpeech};
 use jarvis_core::Config;
 use jarvis_core::commands::Registry;
 use jarvis_core::config::resolve;
-use jarvis_llm::claude::{ClaudeClient, messages_url};
+use jarvis_llm::LlmError;
 use jarvis_llm::tools::MemoryOp;
-use jarvis_llm::{LanguageModel, LlmError};
 
-pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
+/// `model` — другая модель вместо `[llm] model` (`--model`): Claude или
+/// модель из каталога.
+pub fn run(
+    root: &Path,
+    config: &Config,
+    question: &str,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
     let llm = &config.llm;
-    let settings = jarvis_app::brain::claude_settings(llm);
-    let url = std::env::var("JARVIS_LLM_URL").unwrap_or_else(|_| messages_url(&llm.server));
+    let mut settings = jarvis_app::brain::claude_settings(llm);
+    if let Some(model) = model {
+        settings.model = model.trim().to_owned();
+    }
+    let mut target = ModelTarget::new(config, settings)
+        .map_err(|e| anyhow::anyhow!(jarvis_core::error_chain(&e)))?;
+    let fake_server = std::env::var("JARVIS_LLM_URL").ok();
+    if let Some(url) = &fake_server {
+        target = target.with_url(url.clone());
+    }
+    eprintln!("Модель: {} ({})", target.model(), target.url());
     let factory: ModelFactory = Box::new(move || {
-        let key = match std::env::var("JARVIS_LLM_URL") {
+        let key = match &fake_server {
             // Поддельный сервер в тестах — настоящий ключ ему не нужен.
-            Ok(_) => "sk-ant-local-test".to_owned(),
-            Err(_) => jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?,
+            Some(_) => "sk-ant-local-test".to_owned(),
+            None => jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?,
         };
-        Ok(
-            Box::new(ClaudeClient::with_url(key, settings.clone(), url.clone())?)
-                as Box<dyn LanguageModel>,
-        )
+        target.connect(key)
     });
     let registry = Registry::load(&resolve(root, &config.paths.commands));
 
@@ -77,7 +91,7 @@ pub fn run(root: &Path, config: &Config, question: &str) -> anyhow::Result<()> {
             conversation: Duration::from_secs(60),
             ledger: Some(
                 jarvis_app::spend::Ledger::open(&data_dir, jarvis_app::brain::local_now())
-                    .with_price_factor(config.llm.price_factor),
+                    .priced_by(config),
             ),
             daily_limit_usd: jarvis_app::spend::daily_limit_usd(
                 config.llm.daily_limit,

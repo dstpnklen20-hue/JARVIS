@@ -187,3 +187,87 @@ fn closed_port_means_offline() {
         .unwrap_err();
     assert!(err.is_offline(), "{err:?}");
 }
+
+const OPENAI_STREAM: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Добрый вечер, \"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"сэр.\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\n\
+data: [DONE]\n\n";
+
+#[test]
+fn openai_format_streams_over_http_with_bearer_key() {
+    use jarvis_llm::openai::{OpenAiClient, OpenAiSettings};
+    let (url, request) = serve_once("200 OK", "text/event-stream", OPENAI_STREAM);
+    let url = url.replace("/v1/messages", "/v1/chat/completions");
+    let client = OpenAiClient::with_url(
+        "tk_ai_test-key".into(),
+        OpenAiSettings {
+            model: "deepseek-v4.1-flash".into(),
+            max_tokens: 256,
+        },
+        url,
+    )
+    .unwrap();
+    let messages = [json!({"role": "user", "content": "привет"})];
+    let mut pieces = Vec::new();
+    let turn = client
+        .respond(
+            &Request {
+                system: "Ты — Джарвис",
+                tools: &[],
+                messages: &messages,
+            },
+            &AtomicBool::new(false),
+            &mut |p| pieces.push(p.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(pieces, ["Добрый вечер, ", "сэр."]);
+    assert_eq!(turn.text, "Добрый вечер, сэр.");
+    assert_eq!(turn.model, "deepseek-v4.1-flash");
+    assert_eq!(turn.usage.input, 50);
+    assert_eq!(turn.usage.output, 5);
+    let sent = request.recv().unwrap();
+    assert!(sent.starts_with("POST /v1/chat/completions"), "{sent}");
+    assert!(
+        sent.to_ascii_lowercase()
+            .contains("authorization: bearer tk_ai_test-key")
+    );
+    assert!(sent.contains("\"role\":\"system\""));
+    assert!(sent.contains("\"include_usage\":true"));
+}
+
+#[test]
+fn openai_format_error_body_is_reported() {
+    use jarvis_llm::openai::{OpenAiClient, OpenAiSettings};
+    // Приёмник держим: сервер присылает в него текст запроса.
+    let (url, _request) = serve_once(
+        "402 Payment Required",
+        "application/json",
+        "{\"detail\":\"В пакете недостаточно токенов\"}",
+    );
+    let client = OpenAiClient::with_url(
+        "tk_ai_test-key".into(),
+        OpenAiSettings {
+            model: "gpt-6-luna".into(),
+            max_tokens: 256,
+        },
+        url,
+    )
+    .unwrap();
+    let messages = [json!({"role": "user", "content": "привет"})];
+    let err = client
+        .respond(
+            &Request {
+                system: "s",
+                tools: &[],
+                messages: &messages,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, LlmError::Api { status: 402, ref message, .. } if message.contains("недостаточно")),
+        "{err:?}"
+    );
+}

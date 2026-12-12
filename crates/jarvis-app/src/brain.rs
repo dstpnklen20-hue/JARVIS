@@ -513,6 +513,118 @@ pub fn claude_settings(llm: &jarvis_core::config::Llm) -> jarvis_llm::claude::Cl
     }
 }
 
+/// С какой моделью и как говорить: Claude — формат Anthropic по адресу
+/// `[llm] server`; модель из каталога с форматом OpenAI — по адресу
+/// `[llm] openai_server`. Готовится заранее (в фабрику уходит копия).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelTarget {
+    Anthropic {
+        settings: jarvis_llm::claude::ClaudeSettings,
+        url: String,
+    },
+    OpenAi {
+        settings: jarvis_llm::openai::OpenAiSettings,
+        url: String,
+    },
+}
+
+impl ModelTarget {
+    /// Цель по настройкам запроса: формат — из каталога моделей.
+    pub fn new(
+        config: &jarvis_core::Config,
+        settings: jarvis_llm::claude::ClaudeSettings,
+    ) -> Result<Self, LlmError> {
+        use jarvis_core::catalog::Format;
+        match config.catalog.format_of(&settings.model) {
+            Format::Anthropic => Ok(Self::Anthropic {
+                url: jarvis_llm::claude::messages_url(&config.llm.server),
+                settings,
+            }),
+            Format::Openai => {
+                let server = config.llm.openai_server.trim();
+                if server.is_empty() {
+                    return Err(LlmError::NoOpenAiServer {
+                        model: settings.model,
+                    });
+                }
+                Ok(Self::OpenAi {
+                    url: jarvis_llm::openai::chat_url(server),
+                    settings: jarvis_llm::openai::OpenAiSettings {
+                        model: settings.model,
+                        max_tokens: settings.max_tokens,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Другой адрес (поддельный сервер в тестах `--ask`).
+    pub fn with_url(mut self, new_url: String) -> Self {
+        match &mut self {
+            Self::Anthropic { url, .. } | Self::OpenAi { url, .. } => *url = new_url,
+        }
+        self
+    }
+
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Anthropic { settings, .. } => &settings.model,
+            Self::OpenAi { settings, .. } => &settings.model,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Anthropic { url, .. } | Self::OpenAi { url, .. } => url,
+        }
+    }
+
+    /// Клиент с ключом.
+    pub fn connect(&self, key: String) -> Result<Box<dyn LanguageModel>, LlmError> {
+        Ok(match self {
+            Self::Anthropic { settings, url } => Box::new(
+                jarvis_llm::claude::ClaudeClient::with_url(key, settings.clone(), url.clone())?,
+            ),
+            Self::OpenAi { settings, url } => Box::new(jarvis_llm::openai::OpenAiClient::with_url(
+                key,
+                settings.clone(),
+                url.clone(),
+            )?),
+        })
+    }
+
+    /// Фабрика для «мозга»: ключ берётся из хранилища при каждом подключении.
+    /// Цель не собралась (нет адреса для модели OpenAI) — каждый вопрос
+    /// получает эту ошибку: Джарвис скажет, что не так, а не замолчит.
+    pub fn factory_for(
+        config: &jarvis_core::Config,
+        settings: jarvis_llm::claude::ClaudeSettings,
+    ) -> ModelFactory {
+        match Self::new(config, settings) {
+            Ok(target) => target.factory(),
+            Err(e) => {
+                let model = match e {
+                    LlmError::NoOpenAiServer { model } => model,
+                    other => other.to_string(),
+                };
+                Box::new(move || {
+                    Err(LlmError::NoOpenAiServer {
+                        model: model.clone(),
+                    })
+                })
+            }
+        }
+    }
+
+    /// Фабрика для «мозга»: ключ берётся из хранилища при каждом подключении.
+    pub fn factory(self) -> ModelFactory {
+        Box::new(move || {
+            let key = jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?;
+            self.connect(key)
+        })
+    }
+}
+
 pub fn local_now() -> time::OffsetDateTime {
     time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc())
 }

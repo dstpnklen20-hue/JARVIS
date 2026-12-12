@@ -17,7 +17,8 @@ use jarvis_actions::{
 };
 use jarvis_app::answer::{SpeechQueue, thinking_cue_due};
 use jarvis_app::brain::{
-    Brain, BrainEvent, BrainOptions, Failure, ModelFactory, local_now, slot_values, tool_commands,
+    Brain, BrainEvent, BrainOptions, Failure, ModelFactory, ModelTarget, local_now, slot_values,
+    tool_commands,
 };
 use jarvis_app::claude_task::{
     self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
@@ -54,10 +55,8 @@ use jarvis_core::journal::{self, ActionJournal, AnswerSource, Entry, PermissionN
 use jarvis_core::permissions::{Answer, PermissionStore, Verdict};
 use jarvis_core::slots::SlotValues;
 use jarvis_core::state::{Effect, Event, Reply, State, Timings, transition};
-use jarvis_llm::claude::{ClaudeClient, messages_url};
 use jarvis_llm::conversation::ToolOutcome;
 use jarvis_llm::tools::{CommandRequest, MemoryOp, MemoryRequest};
-use jarvis_llm::{LanguageModel, LlmError};
 use jarvis_nlu::answers::{PermissionReply, parse_reply};
 use jarvis_nlu::{CommandMatcher, CommandPhrases, MatchResult, Thresholds};
 use jarvis_platform::{
@@ -3983,16 +3982,18 @@ fn spawn_brain(
 ) -> Option<Brain> {
     let llm = &config.llm;
     let settings = jarvis_app::brain::claude_settings(llm);
-    let url = messages_url(&llm.server);
-    let factory: ModelFactory = Box::new(move || {
-        let key = jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?;
-        let client = ClaudeClient::with_url(key, settings.clone(), url.clone())?;
-        Ok(Box::new(client) as Box<dyn LanguageModel>)
-    });
-    tracing::info!(model = %llm.model, effort = %llm.effort, server = %llm.server, "нейросеть включена");
+    let factory: ModelFactory = ModelTarget::factory_for(config, settings);
+    tracing::info!(
+        model = %llm.model,
+        format = ?config.catalog.format_of(&llm.model),
+        effort = %llm.effort,
+        server = %llm.server,
+        openai_server = %llm.openai_server,
+        "нейросеть включена"
+    );
     let options = BrainOptions {
         conversation: Duration::from_secs(u64::from(llm.memory_mins) * 60),
-        ledger: Some(Ledger::open(data_dir, local_now()).with_price_factor(llm.price_factor)),
+        ledger: Some(Ledger::open(data_dir, local_now()).priced_by(config)),
         daily_limit_usd: daily_limit_usd(llm.daily_limit, llm.rub_per_usd),
         day_log: if memory {
             DayLog::open(data_dir, config.memory.encrypt)

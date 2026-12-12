@@ -23,7 +23,6 @@ use jarvis_core::permissions::{PERMISSIONS_FILE, PermissionStore};
 use jarvis_core::root::{self, project_path};
 use jarvis_core::state::Reply;
 use jarvis_core::{Config, error_chain};
-use jarvis_llm::claude::{ClaudeClient, messages_url};
 use jarvis_llm::{AssistantTurn, LanguageModel, LlmError, Request};
 use jarvis_platform::{MIN_SUPPORTED_BUILD, OsInfo};
 use serde_json::json;
@@ -359,24 +358,32 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
             )];
         }
     };
-    let server = if llm.server.trim().is_empty() {
-        "напрямую в Anthropic".to_owned()
-    } else {
-        format!("через {}", llm.server.trim())
+    // Куда пойдёт вопрос к модели: формат и адрес.
+    let server = |model: &str| {
+        let mut settings = jarvis_app::brain::claude_settings(llm);
+        settings.model = model.trim().to_owned();
+        match jarvis_app::brain::ModelTarget::new(config, settings) {
+            Ok(target @ jarvis_app::brain::ModelTarget::OpenAi { .. }) => {
+                format!("формат OpenAI, через {}", target.url())
+            }
+            _ if llm.server.trim().is_empty() => "напрямую в Anthropic".to_owned(),
+            _ => format!("через {}", llm.server.trim()),
+        }
     };
 
     eprintln!("Проверяю связь с нейросетью (короткий платный вопрос, доли цента)…");
-    let mut ledger = Ledger::open(&crate::hearing::data_dir(root, config), local_now())
-        .with_price_factor(config.llm.price_factor);
-    let main = ClaudeClient::with_url(
-        key,
-        jarvis_app::brain::claude_settings(llm),
-        messages_url(&llm.server),
-    )
-    .map(|c| Box::new(c) as Box<dyn LanguageModel>);
+    let mut ledger =
+        Ledger::open(&crate::hearing::data_dir(root, config), local_now()).priced_by(config);
+    let main = jarvis_app::brain::ModelTarget::new(config, jarvis_app::brain::claude_settings(llm))
+        .and_then(|target| target.connect(key));
     let (main, reached) = probe_item(
         TITLE,
-        &format!("{}, усилие {}, {server}", llm.model.trim(), llm.effort),
+        &format!(
+            "{}, усилие {}, {}",
+            llm.model.trim(),
+            llm.effort,
+            server(&llm.model)
+        ),
         main,
         &mut ledger,
         llm.rub_per_usd,
@@ -384,7 +391,11 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
     let mut items = vec![main];
     if config.memory.enabled && config.memory.sleep {
         const SLEEP_TITLE: &str = "Нейросеть «сна»";
-        let what = format!("{}, {server}", config.memory.model.trim());
+        let what = format!(
+            "{}, {}",
+            config.memory.model.trim(),
+            server(&config.memory.model)
+        );
         items.push(if reached {
             probe_item(
                 SLEEP_TITLE,

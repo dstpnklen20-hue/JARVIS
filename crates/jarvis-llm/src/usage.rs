@@ -48,14 +48,16 @@ impl Usage {
 
     /// Цена в долларах; `None` — модель неизвестна.
     pub fn cost_usd(&self, model: &str) -> Option<f64> {
-        let p = price(model)?;
+        price(model).map(|p| self.cost_at(&p))
+    }
+
+    /// Цена в долларах по заданным ценам (каталог посредника).
+    pub fn cost_at(&self, p: &Price) -> f64 {
         let m = |tokens: u64, per_million: f64| tokens as f64 * per_million / 1_000_000.0;
-        Some(
-            m(self.input, p.input)
-                + m(self.output, p.output)
-                + m(self.cache_write, p.cache_write)
-                + m(self.cache_read, p.cache_read),
-        )
+        m(self.input, p.input)
+            + m(self.output, p.output)
+            + m(self.cache_write, p.cache_write)
+            + m(self.cache_read, p.cache_read)
     }
 }
 

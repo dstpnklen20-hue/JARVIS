@@ -264,11 +264,12 @@ pub fn task_message(task: &Task, memory: &Memory) -> String {
     text
 }
 
-/// Модель «сна»: тот же сервер и ключ, что у разговора, своя модель; без
+/// Модель «сна»: тот же сервер и ключ, что у разговора, своя модель (может
+/// быть и моделью из каталога — формат OpenAI); без
 /// запасной модели (Haiku 5.5 её не принимает) и с запасом токенов на
 /// раздумья.
 pub fn sleep_model(config: &jarvis_core::Config) -> Result<Box<dyn LanguageModel>, LlmError> {
-    use jarvis_llm::claude::{ClaudeClient, ClaudeSettings, messages_url};
+    use jarvis_llm::claude::ClaudeSettings;
     let llm = &config.llm;
     let settings = ClaudeSettings {
         model: config.memory.model.trim().to_owned(),
@@ -278,12 +279,9 @@ pub fn sleep_model(config: &jarvis_core::Config) -> Result<Box<dyn LanguageModel
         fallback: false,
         bearer: llm.auth == "bearer",
     };
+    let target = crate::brain::ModelTarget::new(config, settings)?;
     let key = jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?;
-    Ok(Box::new(ClaudeClient::with_url(
-        key,
-        settings,
-        messages_url(&llm.server),
-    )?))
+    target.connect(key)
 }
 
 /// Спросить модель с сообщением [`task_message`]. Возвращает решение и ход
