@@ -189,8 +189,36 @@ fn find_body(
     }
 }
 
+/// Прямоугольник на экране: левый, верхний, правый, нижний края.
+type Bounds = (i32, i32, i32, i32);
+
+/// Пересечение прямоугольников; пусто — `None`.
+fn intersect(a: Bounds, b: Bounds) -> Option<Bounds> {
+    let r = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (r.0 < r.2 && r.1 < r.3).then_some(r)
+}
+
+/// Куда щёлкнуть в тексте заметки: его видимая часть — пересечение с
+/// предками (длинная заметка прокручивается внутри окна, и низ её текста
+/// уходит за край — щелчок туда попадал мимо). Середина видимой части по
+/// высоте, у левого края; дальше Ctrl+End всё равно ведёт в конец.
+fn click_point(body: Bounds, ancestors: &[Bounds]) -> Option<(i32, i32)> {
+    let mut vis = body;
+    for &a in ancestors {
+        // У части групп размеров нет — они ничего не обрезают.
+        if a.2 - a.0 <= 0 || a.3 - a.1 <= 0 {
+            continue;
+        }
+        vis = intersect(vis, a)?;
+    }
+    if vis.2 - vis.0 < 40 || vis.3 - vis.1 < 20 {
+        return None;
+    }
+    Some((vis.0 + 30, (vis.1 + vis.3) / 2))
+}
+
 /// Текст заметки виден на экране: элемент под точкой щелчка — он сам или
-/// его часть. Возвращает, куда щёлкнуть (у нижнего края — в последние строки).
+/// его часть. Возвращает, куда щёлкнуть.
 fn visible(
     automation: &IUIAutomation,
     window: RawHwnd,
@@ -198,16 +226,31 @@ fn visible(
 ) -> Option<OpenNote> {
     // SAFETY: чтение свойств элементов UI Automation; интерфейсы освобождаются сами.
     unsafe {
-        let rect = body.CurrentBoundingRectangle().ok()?;
-        if rect.right - rect.left < 40 || rect.bottom - rect.top < 20 {
-            return None;
-        }
-        let point = POINT {
-            x: rect.left + 30,
-            y: rect.bottom - 8,
+        let bounds = |e: &IUIAutomationElement| {
+            e.CurrentBoundingRectangle()
+                .ok()
+                .map(|r| (r.left, r.top, r.right, r.bottom))
         };
-        let class = class_name(body);
         let walker = automation.RawViewWalker().ok()?;
+        // Предки до документа страницы включительно.
+        let mut ancestors = Vec::new();
+        let mut parent = walker.GetParentElement(body).ok();
+        for _ in 0..16 {
+            let Some(p) = parent else { break };
+            if let Some(b) = bounds(&p) {
+                ancestors.push(b);
+            }
+            let is_doc = p
+                .CurrentControlType()
+                .is_ok_and(|t| t == UIA_DocumentControlTypeId);
+            if is_doc {
+                break;
+            }
+            parent = walker.GetParentElement(&p).ok();
+        }
+        let (x, y) = click_point(bounds(body)?, &ancestors)?;
+        let point = POINT { x, y };
+        let class = class_name(body);
         let mut hit = automation.ElementFromPoint(point).ok()?;
         for _ in 0..6 {
             if class_name(&hit) == class {
@@ -316,5 +359,33 @@ fn type_text(text: &str) {
             key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
         ]);
         std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_goes_into_the_visible_part_of_a_long_note() {
+        // Замер 2026-12-12: текст 1585–2516, окно заметки обрезает по 2351.
+        let body = (304, 1585, 1030, 2516);
+        let ancestors = [
+            (304, 1537, 1030, 2351),
+            (0, 0, 0, 0),
+            (284, 1517, 1050, 2424),
+        ];
+        let (x, y) = click_point(body, &ancestors).unwrap();
+        assert_eq!(x, 334);
+        assert!((1585..2351).contains(&y), "{y}");
+        // Короткая заметка — середина текста.
+        assert_eq!(
+            click_point((10, 100, 500, 200), &[(0, 0, 600, 800)]),
+            Some((40, 150))
+        );
+        // Текст целиком за краем — не виден.
+        assert_eq!(click_point(body, &[(304, 0, 1030, 1500)]), None);
+        // Видна полоска — слишком мало, чтобы щёлкать.
+        assert_eq!(click_point(body, &[(304, 0, 1030, 1595)]), None);
     }
 }
