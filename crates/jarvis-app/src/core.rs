@@ -2490,7 +2490,7 @@ impl Core {
         } else if now.saturating_duration_since(started) <= jarvis_app::selfcheck::ALL_OK_LATEST {
             tracing::info!("самопроверка — вслух: все системы в норме");
             if self.pack.variants(Reply::AllOk).is_empty() {
-                self.say_or(None, "Все системы в норме, сэр.");
+                self.say_or(None, "Все системы в норме.");
             } else {
                 self.play(Reply::AllOk);
             }

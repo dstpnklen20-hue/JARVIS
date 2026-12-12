@@ -43,7 +43,7 @@ $replies = [ordered]@{
     thinking       = @('Секунду, сэр.', 'Одну минуту, сэр.')
     offline        = @('Нет связи с сервером, сэр.')
     # Самопроверка при запуске прошла.
-    all_ok         = @('Все системы в норме, сэр.')
+    all_ok         = @('Все системы в норме.')
 }
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
