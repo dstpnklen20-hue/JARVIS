@@ -449,6 +449,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exchange_with_lookups_translates_to_tool_messages_in_order() {
+        let history = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "погода и ютуб"}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "w1", "name": "weather", "input": {"city": "Москва"}},
+                {"type": "tool_use", "id": "c1", "name": "run_command", "input": {"command": "x"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "w1", "content": "-5", "is_error": false},
+                {"type": "tool_result", "tool_use_id": "c1", "content": "позже", "is_error": true}
+            ]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Минус пять, сэр."}]}),
+        ];
+        let m = messages("s", &history);
+        let roles: Vec<&str> = m.iter().map(|x| x["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "tool", "assistant"]
+        );
+        assert!(m[2]["content"].is_null(), "только вызовы — content: null");
+        assert_eq!(m[2]["tool_calls"].as_array().map(Vec::len), Some(2));
+        assert_eq!(m[3]["tool_call_id"], "w1");
+        assert_eq!(m[4]["tool_call_id"], "c1");
+        assert_eq!(m[4]["content"], "Ошибка: позже");
+        assert_eq!(m[5]["content"], "Минус пять, сэр.");
+    }
+
     fn run(chunks: &[&str]) -> (Vec<String>, AssistantTurn) {
         let mut b = ChunkBuilder::default();
         let mut pieces = Vec::new();

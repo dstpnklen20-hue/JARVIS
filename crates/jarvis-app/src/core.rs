@@ -2669,8 +2669,55 @@ impl Core {
                     self.warn_limit(&today);
                 }
             }
+            BrainEvent::Looking { generation, what } if current(generation, &self.answer) => {
+                let Some(answer) = self.answer.as_ref() else {
+                    return;
+                };
+                let question = answer.question.clone();
+                let quiet_so_far = !answer.text_arrived && !answer.spoken && !answer.cue_played;
+                if !answer.text_arrived {
+                    self.show_answer_text(
+                        &question,
+                        &format!("Справка — {what}…"),
+                        AnswerStatus::Thinking,
+                    );
+                }
+                // Справка — это ещё пара секунд: «Секунду, сэр» сразу, а не через 2,5 с.
+                if quiet_so_far {
+                    if let Some(answer) = self.answer.as_mut() {
+                        answer.cue_played = true;
+                    }
+                    self.play_in_answer(Reply::Thinking);
+                }
+            }
+            // Запрос сервису уже ушёл — в журнал, даже если ответ устарел.
+            BrainEvent::Looked {
+                question, record, ..
+            } => self.journal_lookup(&question, &record),
             _ => {} // устаревший ответ
         }
+    }
+
+    /// Справка из интернета — в журнал действий (разрешена настройкой).
+    fn journal_lookup(&self, question: &str, record: &jarvis_app::lookup::LookupRecord) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        journal.write(&Entry {
+            time: journal::now(),
+            heard: question.to_owned(),
+            command: format!("lookup:{}", record.tool),
+            slots: record.args.clone(),
+            score: 1.0,
+            permission: PermissionNote::Setting,
+            answered_by: None,
+            result: if record.error.is_none() {
+                "ok"
+            } else {
+                "failed"
+            },
+            error: record.error.clone(),
+        });
     }
 
     /// Дневной лимит в долларах (`None` — без лимита).
@@ -2838,6 +2885,11 @@ impl Core {
             return;
         };
         if !answer.done && now.duration_since(answer.asked) > ANSWER_DEADLINE {
+            // Мозг бросить тоже: иначе он продолжит (ходы, справки — за деньги)
+            // ответ, которого уже никто не ждёт.
+            if let Some(brain) = &self.brain {
+                brain.cancel();
+            }
             self.on_brain(BrainEvent::Failed {
                 generation: answer.generation,
                 failure: Failure::Other("нейросеть не ответила вовремя".into()),
@@ -4002,6 +4054,7 @@ fn spawn_brain(
             DayLog::disabled()
         },
         memory_tool: memory,
+        lookups: jarvis_app::lookup::from_config(config),
     };
     Brain::spawn(
         factory,

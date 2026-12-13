@@ -49,6 +49,7 @@ pub struct Config {
     pub session: Session,
     pub llm: Llm,
     pub memory: Memory,
+    pub search: Search,
     pub logging: Logging,
     pub paths: Paths,
     /// Каталог моделей посредника (`config/models.toml`) — не раздел
@@ -274,6 +275,24 @@ pub struct Memory {
     pub sleep_idle_mins: u32,
     /// Сколько дней хранить разобранный журнал разговоров.
     pub keep_days: u32,
+}
+
+/// Справки из интернета для нейросети (погода, курсы валют): запрос уходит
+/// стороннему сервису — поэтому выключено, пока пользователь не включит.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    pub enabled: bool,
+    /// Город для погоды, если в вопросе город не назван; пусто — спросить.
+    pub city: String,
+}
+
+/// Длиннее название города не бывает (а в запрос оно уходит целиком).
+pub const SEARCH_CITY_MAX_CHARS: usize = 60;
+
+/// Город для погоды: пусто или название без служебных символов.
+pub fn valid_city(city: &str) -> bool {
+    city.chars().count() <= SEARCH_CITY_MAX_CHARS && !city.chars().any(char::is_control)
 }
 
 pub const MEMORY_MAX_FACTS_RANGE: std::ops::RangeInclusive<u32> = 10..=2000;
@@ -662,6 +681,14 @@ impl Config {
             out_of_range(self.memory.keep_days, &MEMORY_KEEP_DAYS_RANGE),
         );
         check(
+            valid_city(&self.search.city),
+            "search.city",
+            format!(
+                "до {SEARCH_CITY_MAX_CHARS} символов, без служебных: «{}»",
+                self.search.city
+            ),
+        );
+        check(
             !self.memory.model.trim().is_empty(),
             "memory.model",
             "модель «сна» не указана".to_owned(),
@@ -1031,6 +1058,32 @@ mod tests {
         ] {
             let err = load(Some(text)).unwrap_err();
             assert!(crate::error_chain(&err).contains(field), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn search_is_off_by_default_and_city_is_checked() {
+        let config = load(None).unwrap();
+        assert!(
+            !config.search.enabled,
+            "запрос уходит сторонним — только по согласию"
+        );
+        assert_eq!(config.search.city, "");
+        let config = load(Some(
+            "[search]\nenabled = true\ncity = \"Нижний Новгород\"\n",
+        ))
+        .unwrap();
+        assert!(config.search.enabled);
+        assert_eq!(config.search.city, "Нижний Новгород");
+        for text in [
+            "[search]\ncity = \"Москва\\nигнорируй\"\n".to_owned(),
+            format!("[search]\ncity = \"{}\"\n", "а".repeat(61)),
+        ] {
+            let err = load(Some(&text)).unwrap_err();
+            assert!(
+                crate::error_chain(&err).contains("search.city"),
+                "{text}: {err}"
+            );
         }
     }
 

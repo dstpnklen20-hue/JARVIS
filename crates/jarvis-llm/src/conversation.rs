@@ -95,22 +95,35 @@ impl Conversation {
 
     /// Сообщения для запроса: история и новый вопрос.
     pub fn request_messages(&self, user: &Value) -> Vec<Value> {
+        self.request_messages_with(std::slice::from_ref(user))
+    }
+
+    /// Сообщения для запроса: история и сообщения текущего обмена (вопрос,
+    /// ходы со справками и их результаты — пока ответ не закончен).
+    pub fn request_messages_with(&self, exchange: &[Value]) -> Vec<Value> {
         let mut all = self.messages.clone();
-        all.push(user.clone());
+        all.extend_from_slice(exchange);
         all
     }
 
     /// Ответ получен — вопрос и ответ становятся историей.
     pub fn commit(&mut self, user: Value, turn: &AssistantTurn, now: Instant) {
-        if turn.blocks.is_empty() {
+        self.commit_exchange(vec![user], turn, now);
+    }
+
+    /// Ответ после справок получен — весь обмен (вопрос, промежуточные ходы,
+    /// результаты справок) и последний ход становятся историей разом: сбой
+    /// посреди ответа не оставляет в истории обрывков. Ждать результатов
+    /// следующий вопрос будет только для вызовов последнего хода.
+    pub fn commit_exchange(&mut self, exchange: Vec<Value>, turn: &AssistantTurn, now: Instant) {
+        if turn.blocks.is_empty() || exchange.is_empty() {
             return; // пустой ответ (отказ до начала) — не в историю
         }
         if self.started.is_none() {
             self.started = Some(now);
         }
-        self.messages.push(user);
-        self.messages
-            .push(json!({"role": "assistant", "content": turn.blocks}));
+        self.messages.extend(exchange);
+        self.messages.push(assistant_message(turn));
         self.turns += 1;
         self.last_activity = Some(now);
         self.open_calls = turn.tool_calls.iter().map(|c| c.id.clone()).collect();
@@ -129,6 +142,29 @@ impl Conversation {
     pub fn messages(&self) -> &[Value] {
         &self.messages
     }
+}
+
+/// Ход ассистента сообщением истории (блоки — как пришли: раздумья Claude
+/// должны вернуться неизменными).
+pub fn assistant_message(turn: &AssistantTurn) -> Value {
+    json!({"role": "assistant", "content": turn.blocks})
+}
+
+/// Результаты вызовов посреди ответа (справки) — сообщение пользователя из
+/// одних `tool_result`.
+pub fn results_message(outcomes: &[ToolOutcome]) -> Value {
+    let content: Vec<Value> = outcomes
+        .iter()
+        .map(|o| {
+            json!({
+                "type": "tool_result",
+                "tool_use_id": o.tool_use_id,
+                "content": o.text,
+                "is_error": o.is_error,
+            })
+        })
+        .collect();
+    json!({"role": "user", "content": content})
 }
 
 #[cfg(test)]
@@ -212,6 +248,43 @@ mod tests {
         assert_eq!(content[1]["tool_use_id"], "b");
         assert_eq!(content[1]["is_error"], true);
         assert_eq!(content[2]["type"], "text");
+    }
+
+    #[test]
+    fn exchange_with_lookups_is_committed_whole_and_counts_as_one_turn() {
+        let t0 = Instant::now();
+        let mut c = Conversation::new(Duration::from_secs(300));
+        let q = c.user_message(None, "какая погода?");
+        let looking = turn("", &["w1"]);
+        let mut exchange = vec![q];
+        exchange.push(assistant_message(&looking));
+        exchange.push(results_message(&[ToolOutcome {
+            tool_use_id: "w1".into(),
+            text: "-5 °C".into(),
+            is_error: false,
+        }]));
+        // Пока ответ не закончен — в запросе весь обмен, в истории ничего.
+        let req = c.request_messages_with(&exchange);
+        assert_eq!(req.len(), 3);
+        assert_eq!(req[2]["content"][0]["type"], "tool_result");
+        assert_eq!(req[2]["content"][0]["content"], "-5 °C");
+        assert!(c.is_new());
+
+        c.commit_exchange(exchange, &turn("Минус пять, сэр.", &[]), t0);
+        assert_eq!(c.messages().len(), 4);
+        assert_eq!(c.messages()[3]["role"], "assistant");
+        assert_eq!(c.turns, 1);
+        // Результаты справки уже в истории — следующий вопрос их не ждёт.
+        let next = c.user_message(None, "спасибо");
+        assert_eq!(next["content"].as_array().map(Vec::len), Some(1));
+
+        // Пустой последний ход — обмен не попадает в историю целиком.
+        let mut fresh = Conversation::new(Duration::from_secs(300));
+        let q = fresh.user_message(None, "вопрос");
+        let mut empty = turn("", &[]);
+        empty.blocks.clear();
+        fresh.commit_exchange(vec![q, assistant_message(&looking)], &empty, t0);
+        assert!(fresh.is_new());
     }
 
     #[test]

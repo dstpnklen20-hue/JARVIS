@@ -182,7 +182,15 @@ impl TurnBuilder {
                 ),
                 _ => true,
             })
-            .map(|(_, b)| b.clone())
+            .map(|(_, b)| {
+                // Неразборчивые параметры — в истории `{}`: `null` API не
+                // примет, и испортился бы весь разговор (вызов и так отклонён).
+                let mut b = b.clone();
+                if b["type"] == "tool_use" && b["input"].is_null() {
+                    b["input"] = json!({});
+                }
+                b
+            })
             .collect();
         let tool_calls = blocks
             .iter()
@@ -278,6 +286,18 @@ mod tests {
             }]
         );
         assert_eq!(turn.blocks[1]["input"]["command"], "media_volume_set");
+    }
+
+    #[test]
+    fn cut_tool_call_is_rejected_but_history_gets_an_empty_object() {
+        let raw = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"weather\",\"input\":{}}}\n\n\
+            event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\": \\\"Мос\"}}\n\n\
+            event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+            event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{}}\n\n";
+        let (_, turn) = run(raw);
+        assert_eq!(turn.stop_reason, "max_tokens");
+        assert_eq!(turn.tool_calls[0].input, None, "вызов отклонится");
+        assert_eq!(turn.blocks[0]["input"], json!({}), "null API бы не принял");
     }
 
     #[test]

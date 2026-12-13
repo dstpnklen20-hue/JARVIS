@@ -58,6 +58,10 @@ pub struct SettingsForm {
     pub voice_check: bool,
     /// Порог сходства голоса: «auto» или число 0.10–0.90.
     pub threshold: String,
+    /// Справки из интернета (`[search] enabled`): погода, курсы ЦБ.
+    pub search: bool,
+    /// Город для погоды (`[search] city`); пусто — спросить.
+    pub city: String,
 }
 
 /// Самопроверка при запуске: варианты для окна.
@@ -240,6 +244,8 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
             .map(|(value, label)| json!({ "value": value, "label": label }))
             .collect::<Vec<_>>(),
         "threshold": threshold_text(&config.speaker.threshold),
+        "search": config.search.enabled,
+        "city": config.search.city,
     }})
 }
 
@@ -308,6 +314,9 @@ pub fn save(
     }
     if !DAILY_LIMIT_RANGE.contains(&form.daily_limit) {
         return Err(unknown("дневной лимит", &form.daily_limit.to_string()));
+    }
+    if !jarvis_core::config::valid_city(form.city.trim()) {
+        return Err(unknown("город для погоды", form.city.trim()));
     }
     let hotkey = form.emergency_stop.trim();
     if !hotkey.is_empty() && jarvis_platform::parse_hotkey(hotkey).is_err() {
@@ -497,6 +506,15 @@ fn apply(
         set(&mut doc, "speaker", "threshold", value)?;
         changed.push("строгость проверки голоса");
     }
+    if form.search != config.search.enabled {
+        set(&mut doc, "search", "enabled", form.search.into())?;
+        changed.push("справки из интернета");
+    }
+    let city = form.city.split_whitespace().collect::<Vec<_>>().join(" ");
+    if city != config.search.city {
+        set(&mut doc, "search", "city", city.as_str().into())?;
+        changed.push("город для погоды");
+    }
     Ok((doc.to_string(), changed))
 }
 
@@ -609,6 +627,8 @@ mod tests {
             daily_limit: config.llm.daily_limit,
             voice_check: config.speaker.verify,
             threshold: threshold_text(&config.speaker.threshold),
+            search: config.search.enabled,
+            city: config.search.city.clone(),
         }
     }
 
@@ -737,6 +757,21 @@ mod tests {
         assert!(apply(USER, &cfg, &f).is_err());
         f.backup_model = String::new();
         assert!(apply(USER, &cfg, &f).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn search_and_city_are_written_and_checked() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.search = true;
+        f.city = "  Нижний   Новгород ".into();
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["справки из интернета", "город для погоды"]);
+        let new = config(&text);
+        assert!(new.search.enabled);
+        assert_eq!(new.search.city, "Нижний Новгород");
+        // Тот же город другими пробелами — не изменение.
+        assert!(apply(&text, &new, &f).unwrap().1.is_empty());
     }
 
     #[test]

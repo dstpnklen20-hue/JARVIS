@@ -99,6 +99,7 @@ pub fn run(
             ),
             day_log: DayLog::disabled(),
             memory_tool: memory.is_some(),
+            lookups: jarvis_app::lookup::from_config(config),
         },
         Box::new(move |e| {
             let _ = tx.send(e);
@@ -122,7 +123,7 @@ pub fn run(
     let mut first_audio = None;
     let mut done = false;
     let mut failed = None;
-    let mut spent = None;
+    let mut spent: Option<(jarvis_app::spend::AnswerCost, jarvis_app::spend::Spend)> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(BrainEvent::Text { text, .. }) => {
@@ -170,10 +171,34 @@ pub fn run(
                 failed = Some(failure);
                 done = true;
             }
+            Ok(BrainEvent::Looking { what, .. }) => {
+                print!("[справка: {what}…] ");
+                let _ = std::io::stdout().flush();
+            }
+            Ok(BrainEvent::Looked { record, .. }) => {
+                if let Some(error) = &record.error {
+                    print!("[справка не получена: {error}] ");
+                } else {
+                    print!("[справка за {} мс] ", record.ms);
+                }
+                let _ = std::io::stdout().flush();
+            }
             Ok(BrainEvent::Spent {
                 answer: Some(cost),
                 today,
-            }) => spent = Some((cost, today)),
+            }) => {
+                // Ответ после справки — несколько запросов: цена — их сумма.
+                let cost = match spent.take() {
+                    Some((mut total, _)) => {
+                        total.usage.add(&cost.usage);
+                        total.usd = total.usd.zip(cost.usd).map(|(a, b)| a + b);
+                        total.model = cost.model;
+                        total
+                    }
+                    None => cost,
+                };
+                spent = Some((cost, today));
+            }
             Ok(BrainEvent::Spent { answer: None, .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => done = true,

@@ -1842,6 +1842,7 @@ dependencies = [
  "jarvis-llm",
  "jarvis-nlu",
  "jarvis-platform",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",

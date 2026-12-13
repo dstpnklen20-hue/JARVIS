@@ -4,6 +4,7 @@
 pub mod answer;
 pub mod brain;
 pub mod claude_task;
+pub mod lookup;
 pub mod memory;
 pub mod notify;
 pub mod resolver;

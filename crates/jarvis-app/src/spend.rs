@@ -24,6 +24,9 @@ struct Line {
     cache_read: u64,
     /// `None` — цена модели неизвестна.
     usd: Option<f64>,
+    /// Продолжение того же ответа (после справки) — не новый ответ.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    more: bool,
 }
 
 /// Итог за день.
@@ -37,8 +40,11 @@ pub struct Spend {
 }
 
 impl Spend {
-    fn add(&mut self, usage: &Usage, usd: Option<f64>) {
-        self.answers += 1;
+    /// `more` — продолжение уже посчитанного ответа: деньги — да, ответ — нет.
+    fn add(&mut self, usage: &Usage, usd: Option<f64>, more: bool) {
+        if !more {
+            self.answers += 1;
+        }
         self.usage.add(usage);
         match usd {
             Some(usd) => self.usd += usd,
@@ -132,12 +138,24 @@ impl Ledger {
 
     /// Записывает ответ; возвращает его цену и итог за сегодня.
     pub fn record(&mut self, now: OffsetDateTime, model: &str, usage: &Usage) -> AnswerCost {
+        self.record_round(now, model, usage, false)
+    }
+
+    /// Записывает запрос к модели; `more` — продолжение того же ответа
+    /// (после справки): расход считается, число ответов — нет.
+    pub fn record_round(
+        &mut self,
+        now: OffsetDateTime,
+        model: &str,
+        usage: &Usage,
+        more: bool,
+    ) -> AnswerCost {
         let usd = match self.prices.get(model.trim()) {
             Some(price) => Some(usage.cost_at(price)),
             None => usage.cost_usd(model).map(|usd| usd * self.price_factor),
         };
         self.roll(now);
-        self.today.add(usage, usd);
+        self.today.add(usage, usd, more);
         if let Some(path) = &self.path {
             let line = Line {
                 time: stamp(now),
@@ -147,6 +165,7 @@ impl Ledger {
                 cache_write: usage.cache_write,
                 cache_read: usage.cache_read,
                 usd,
+                more,
             };
             if let Err(e) = append(path, &line) {
                 tracing::warn!(path = %path.display(), error = %e, "журнал расхода не записан");
@@ -203,7 +222,7 @@ fn today_from(reader: impl BufRead, day: Date) -> Spend {
                 cache_write: l.cache_write,
                 cache_read: l.cache_read,
             };
-            spend.add(&usage, l.usd);
+            spend.add(&usage, l.usd, l.more);
         }
     }
     spend
@@ -414,6 +433,26 @@ mod tests {
         let today = again.today(datetime!(2026-12-09 18:00 +3));
         assert_eq!(today.answers, 1);
         assert!((today.usd - 2.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuation_after_a_lookup_costs_money_but_is_not_a_new_answer() {
+        let dir = std::env::temp_dir().join(format!("jarvis-spend-more-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = datetime!(2026-12-13 12:00 +3);
+        let mut l = Ledger::open(&dir, now);
+        l.record_round(now, "claude-sonnet-5", &usage(1_000_000, 0, 0), false);
+        l.record_round(now, "claude-sonnet-5", &usage(1_000_000, 0, 0), true);
+        let today = l.today(now);
+        assert_eq!(today.answers, 1);
+        assert!((today.usd - 4.0).abs() < 1e-9);
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert_eq!(text.matches("\"more\":true").count(), 1, "{text}");
+        // После перезапуска — так же.
+        let mut again = Ledger::open(&dir, now);
+        assert_eq!(again.today(now).answers, 1);
+        assert!((again.today(now).usd - 4.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

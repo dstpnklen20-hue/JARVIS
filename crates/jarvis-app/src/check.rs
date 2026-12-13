@@ -148,6 +148,7 @@ fn collect(explicit_root: Option<&Path>) -> (String, Vec<Item>) {
         items.push(check_commands(&root, config));
         items.push(check_permissions(&root));
         items.extend(check_llm(&root, config));
+        items.push(check_search(config));
         items.push(match crate::daemon::check_hotkey(config) {
             Ok(Some(spec)) => Item::new(
                 Status::Ok,
@@ -330,6 +331,46 @@ fn check_commands(root: &Path, config: &Config) -> Item {
         (false, true, true) => Status::Ok,
     };
     Item::new(status, TITLE, summary).with_notes(notes)
+}
+
+/// Справки из интернета: оба сервиса отвечают (город пользователя не уходит).
+fn check_search(config: &Config) -> Item {
+    const TITLE: &str = "Справки из интернета";
+    if !config.search.enabled {
+        return Item::new(
+            Status::Skip,
+            TITLE,
+            "выключены ([search] enabled = false; в окне — «Справки из интернета»)",
+        );
+    }
+    if !config.llm.enabled {
+        return Item::new(Status::Skip, TITLE, "нужна нейросеть ([llm] enabled)");
+    }
+    let lookups = match jarvis_app::lookup::WebLookups::new(&config.search.city) {
+        Ok(l) => l,
+        Err(e) => return Item::new(Status::Fail, TITLE, error_chain(&e)),
+    };
+    let results = lookups.probe();
+    let failed = results.iter().filter(|(_, r)| r.is_err()).count();
+    let notes = results
+        .iter()
+        .map(|(name, result)| match result {
+            Ok(took) => format!("{name}: отвечает за {} мс", took.as_millis()),
+            Err(why) => format!("{name}: {why}"),
+        })
+        .collect();
+    let city = config.search.city.trim();
+    let city = if city.is_empty() {
+        "город для погоды не задан — Джарвис спросит".to_owned()
+    } else {
+        format!("город для погоды: {city}")
+    };
+    let status = match failed {
+        0 => Status::Ok,
+        n if n == results.len() => Status::Fail,
+        _ => Status::Warn,
+    };
+    Item::new(status, TITLE, format!("погода и курсы ЦБ; {city}")).with_notes(notes)
 }
 
 fn check_llm(root: &Path, config: &Config) -> Vec<Item> {

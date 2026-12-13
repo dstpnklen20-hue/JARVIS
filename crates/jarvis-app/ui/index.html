@@ -678,6 +678,14 @@
           <span class="switch"><input type="checkbox" id="set-share-window"><i></i></span>
         </div>
         <div class="row">
+          <label>Справки из интернета<small>погода — Open-Meteo, курсы — ЦБ РФ; город из вопроса уходит в Open-Meteo</small></label>
+          <span class="switch"><input type="checkbox" id="set-search"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Город для погоды<small>когда в вопросе город не назван; пусто — Джарвис спросит</small></label>
+          <input class="field" type="text" id="set-city" placeholder="не задан" maxlength="60" spellcheck="false">
+        </div>
+        <div class="row">
           <label>Сервер нейросети<small>посредник, адрес https://…; пусто — напрямую в Anthropic</small></label>
           <input class="field" type="text" id="set-server" placeholder="напрямую в Anthropic" spellcheck="false">
         </div>
@@ -1278,6 +1286,8 @@ function fillSettings(s) {
   options($("set-backup"), s.backups, s.backup_model);
   if (s.backup_after_secs) $("backup-hint").textContent = `ответит, если основная сбоит или молчит дольше ${s.backup_after_secs} с`;
   $("set-share-window").checked = s.share_window;
+  $("set-search").checked = s.search;
+  $("set-city").value = s.city;
   $("set-server").value = s.server;
   $("set-openai-server").value = s.openai_server;
   $("set-price").value = s.price_factor;
@@ -1311,6 +1321,8 @@ $("save").addEventListener("click", () => send({
   greet: $("set-greet").checked,
   startup_report: $("set-startup-report").value,
   share_window: $("set-share-window").checked,
+  search: $("set-search").checked,
+  city: $("set-city").value.trim(),
   model: $("set-model").value,
   backup_model: $("set-backup").value,
   server: $("set-server").value.trim(),
@@ -1378,6 +1390,8 @@ if (native) {
       startup_reports: [{ value: "always", label: "Вслух — и «в норме», и неполадки" }, { value: "problems", label: "Вслух только неполадки" }, { value: "off", label: "Молча (уведомление)" }],
       startup_report: "always",
       share_window: false,
+      search: false,
+      city: "",
       models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
       model: "claude-sonnet-5",
       backups: [{ value: "", label: "Нет" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],

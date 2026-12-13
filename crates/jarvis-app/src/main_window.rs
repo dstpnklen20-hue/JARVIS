@@ -456,6 +456,7 @@ fn journal_item(entry: &Value) -> Value {
         "saved_never" => "запрещено раньше",
         "timeout" => "не ответили",
         "builtin" => "встроенная",
+        "setting" => "включено в настройках",
         "dry_run" => "режим отладки",
         other => other,
     }
@@ -717,7 +718,7 @@ mod tests {
     fn form_messages_reach_forms_without_type_field() {
         // Формы запрещают лишние поля: тег сообщения не должен в них попасть.
         let msg: PageMsg = serde_json::from_str(
-            r#"{"type":"settings","mic":"default","pack":"jarvis","tts":"dmitri","volume":100,"llm":true,"show_window":true,"follow_up_secs":12,"emergency_stop":"Ctrl+Alt+F12","dry_run":false,"greet":true,"startup_report":"always","share_window":false,"model":"claude-sonnet-5-5","backup_model":"","server":"","openai_server":"","price_factor":1,"rub_per_usd":95,"daily_limit":0,"voice_check":true,"threshold":"auto"}"#,
+            r#"{"type":"settings","mic":"default","pack":"jarvis","tts":"dmitri","volume":100,"llm":true,"show_window":true,"follow_up_secs":12,"emergency_stop":"Ctrl+Alt+F12","dry_run":false,"greet":true,"startup_report":"always","share_window":false,"model":"claude-sonnet-5-5","backup_model":"","server":"","openai_server":"","price_factor":1,"rub_per_usd":95,"daily_limit":0,"voice_check":true,"threshold":"auto","search":false,"city":""}"#,
         )
         .unwrap();
         let PageMsg::Settings(values) = msg else {
@@ -834,6 +835,15 @@ mod tests {
         assert_eq!(list[2]["always_ask"], false);
         assert_eq!(list[3]["always_ask"], true);
         assert_eq!(list[1]["action"], "Открыть youtube");
+    }
+
+    #[test]
+    fn lookup_permission_has_a_russian_label() {
+        let item = journal_item(
+            &json!({"time": "2026-12-13T11:19:42+04:00", "heard": "погода?",
+            "command": "lookup:weather", "permission": "setting", "result": "ok"}),
+        );
+        assert_eq!(item["permission"], "включено в настройках");
     }
 
     #[test]
