@@ -174,7 +174,7 @@ impl Brain {
     }
 }
 
-fn tool_list(commands: &[ToolCommand], memory_tool: bool) -> Vec<Value> {
+pub fn tool_list(commands: &[ToolCommand], memory_tool: bool) -> Vec<Value> {
     let mut tools = vec![tool_definition(commands)];
     if memory_tool {
         tools.push(memory_tool_definition());
@@ -183,7 +183,7 @@ fn tool_list(commands: &[ToolCommand], memory_tool: bool) -> Vec<Value> {
 }
 
 /// Подсказка разговора: характер и, если есть, долгая память.
-fn system_prompt(date: &str, memory: Option<&str>) -> String {
+pub fn system_prompt(date: &str, memory: Option<&str>) -> String {
     match memory {
         Some(block) => format!("{}\n\n{block}", persona(date)),
         None => persona(date),
@@ -513,6 +513,20 @@ pub fn claude_settings(llm: &jarvis_core::config::Llm) -> jarvis_llm::claude::Cl
     }
 }
 
+/// Настройки для другой модели вместо `[llm] model` (`--model`, дегустация):
+/// размышление `between_tools` есть только у Sonnet 5.5 — другим `adaptive`.
+pub fn settings_for(
+    llm: &jarvis_core::config::Llm,
+    model: &str,
+) -> jarvis_llm::claude::ClaudeSettings {
+    let mut settings = claude_settings(llm);
+    settings.model = model.trim().to_owned();
+    if !settings.model.replace('.', "-").contains("sonnet-5-5") {
+        settings.thinking = "adaptive".into();
+    }
+    settings
+}
+
 /// С какой моделью и как говорить: Claude — формат Anthropic по адресу
 /// `[llm] server`; модель из каталога с форматом OpenAI — по адресу
 /// `[llm] openai_server`. Готовится заранее (в фабрику уходит копия).
@@ -614,6 +628,55 @@ impl ModelTarget {
                 })
             }
         }
+    }
+
+    /// Фабрика «мозга» по `[llm]`: основная модель и, если задана, запасная
+    /// ([`jarvis_llm::backup::WithBackup`]). Запасная не собралась (например,
+    /// модель OpenAI без адреса) — работает одна основная, с записью в журнал.
+    pub fn brain_factory(config: &jarvis_core::Config) -> ModelFactory {
+        let llm = &config.llm;
+        let main = claude_settings(llm);
+        let backup_id = llm.backup_model.trim();
+        if backup_id.is_empty() || backup_id == main.model {
+            return Self::factory_for(config, main);
+        }
+        let main_target = match Self::new(config, main) {
+            Ok(target) => target,
+            Err(_) => return Self::factory_for(config, claude_settings(llm)),
+        };
+        let mut backup_settings = settings_for(llm, backup_id);
+        backup_settings.fallback = false;
+        let backup_target = Self::new(config, backup_settings);
+        if let Err(e) = &backup_target {
+            tracing::warn!(
+                backup = %backup_id,
+                error = %jarvis_core::error_chain(e),
+                "запасная модель недоступна — работаю без неё"
+            );
+        }
+        let backup_target = backup_target.ok();
+        let patience = Duration::from_secs(u64::from(llm.backup_after_secs));
+        Box::new(move || {
+            let key = jarvis_llm::secrets::api_key()?.ok_or(LlmError::NoKey)?;
+            let main = main_target.connect(key.clone())?;
+            let Some(backup_target) = &backup_target else {
+                return Ok(main);
+            };
+            match backup_target.connect(key) {
+                Ok(backup) => Ok(Box::new(jarvis_llm::backup::WithBackup::new(
+                    (main_target.model().to_owned(), main),
+                    (backup_target.model().to_owned(), backup),
+                    patience,
+                ))),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %jarvis_core::error_chain(&e),
+                        "запасная модель не подключилась — работаю без неё"
+                    );
+                    Ok(main)
+                }
+            }
+        })
     }
 
     /// Фабрика для «мозга»: ключ берётся из хранилища при каждом подключении.

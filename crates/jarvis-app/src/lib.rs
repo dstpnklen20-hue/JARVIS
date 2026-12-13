@@ -14,6 +14,7 @@ pub mod speech;
 pub mod spend;
 pub mod system;
 pub mod task_panel;
+pub mod taste;
 pub mod timer;
 
 /// Короткий хеш коммита сборки (как на GitHub); «+» — были незакоммиченные

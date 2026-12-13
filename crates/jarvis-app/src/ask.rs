@@ -37,10 +37,10 @@ pub fn run(
     model: Option<&str>,
 ) -> anyhow::Result<()> {
     let llm = &config.llm;
-    let mut settings = jarvis_app::brain::claude_settings(llm);
-    if let Some(model) = model {
-        settings.model = model.trim().to_owned();
-    }
+    let settings = match model {
+        Some(model) => jarvis_app::brain::settings_for(llm, model),
+        None => jarvis_app::brain::claude_settings(llm),
+    };
     let mut target = ModelTarget::new(config, settings)
         .map_err(|e| anyhow::anyhow!(jarvis_core::error_chain(&e)))?;
     let fake_server = std::env::var("JARVIS_LLM_URL").ok();

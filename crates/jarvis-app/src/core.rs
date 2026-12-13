@@ -3981,10 +3981,11 @@ fn spawn_brain(
     events: Sender<CoreMsg>,
 ) -> Option<Brain> {
     let llm = &config.llm;
-    let settings = jarvis_app::brain::claude_settings(llm);
-    let factory: ModelFactory = ModelTarget::factory_for(config, settings);
+    let factory: ModelFactory = ModelTarget::brain_factory(config);
     tracing::info!(
         model = %llm.model,
+        backup = %llm.backup_model,
+        backup_after_secs = llm.backup_after_secs,
         format = ?config.catalog.format_of(&llm.model),
         effort = %llm.effort,
         server = %llm.server,

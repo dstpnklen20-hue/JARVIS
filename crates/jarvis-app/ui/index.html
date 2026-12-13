@@ -661,6 +661,10 @@
           <select id="set-model"></select>
         </div>
         <div class="row">
+          <label>Запасная модель<small id="backup-hint">ответит, если основная сбоит или долго молчит</small></label>
+          <select id="set-backup"></select>
+        </div>
+        <div class="row">
           <label>Ключ API<small id="key-status"></small></label>
           <input class="field" type="password" id="set-key" placeholder="sk-ant-…" autocomplete="off">
           <button class="btn" id="save-key">Сохранить</button>
@@ -1271,6 +1275,8 @@ function fillSettings(s) {
   $("set-greet").checked = s.greet;
   options($("set-startup-report"), s.startup_reports, s.startup_report);
   options($("set-model"), s.models, s.model);
+  options($("set-backup"), s.backups, s.backup_model);
+  if (s.backup_after_secs) $("backup-hint").textContent = `ответит, если основная сбоит или молчит дольше ${s.backup_after_secs} с`;
   $("set-share-window").checked = s.share_window;
   $("set-server").value = s.server;
   $("set-openai-server").value = s.openai_server;
@@ -1306,6 +1312,7 @@ $("save").addEventListener("click", () => send({
   startup_report: $("set-startup-report").value,
   share_window: $("set-share-window").checked,
   model: $("set-model").value,
+  backup_model: $("set-backup").value,
   server: $("set-server").value.trim(),
   openai_server: $("set-openai-server").value.trim(),
   price_factor: Number($("set-price").value) || 1,
@@ -1373,6 +1380,8 @@ if (native) {
       share_window: false,
       models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
       model: "claude-sonnet-5",
+      backups: [{ value: "", label: "Нет" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
+      backup_model: "",
       server: "https://taynik.store/api/ai",
       openai_server: "https://taynik.store/v1",
       price_factor: 0.263,

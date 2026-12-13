@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 
+pub mod backup;
 pub mod claude;
 pub mod conversation;
 pub mod openai;
@@ -44,6 +45,23 @@ pub trait LanguageModel: Send + Sync {
         cancel: &AtomicBool,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<AssistantTurn, LlmError>;
+
+    /// То же, и `on_alive` — при каждом событии от сервера (раздумья, начало
+    /// вызова команды — тоже): по нему видно, что модель работает, а не
+    /// зависла, хотя слов ещё нет. Без своей реализации «живой» — с первым
+    /// куском текста.
+    fn respond_watched(
+        &self,
+        request: &Request<'_>,
+        cancel: &AtomicBool,
+        on_text: &mut dyn FnMut(&str),
+        on_alive: &mut dyn FnMut(),
+    ) -> Result<AssistantTurn, LlmError> {
+        self.respond(request, cancel, &mut |piece| {
+            on_alive();
+            on_text(piece);
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

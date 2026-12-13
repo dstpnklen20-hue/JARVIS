@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title><!--TITLE--></title>
+<style>
+  :root { --bg:#0e1116; --card:#161b22; --line:#2a313c; --text:#e6e6e6; --dim:#8b949e; --ok:#3fb950; --bad:#f85149; --acc:#58a6ff; }
+  body { background:var(--bg); color:var(--text); font:15px/1.5 system-ui, "Segoe UI", sans-serif; max-width:1100px; margin:24px auto; padding:0 16px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .lead { color:var(--dim); margin:0 0 18px; }
+  .bar { display:flex; gap:10px; align-items:center; margin:0 0 18px; flex-wrap:wrap; }
+  button { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 11px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--acc); }
+  button.on.r-good { background:#1f6f3a; border-color:var(--ok); }
+  button.on.r-ok { background:#5a4a12; border-color:#d29922; }
+  button.on.r-bad { background:#6e1f1f; border-color:var(--bad); }
+  section.q { border-top:1px solid var(--line); padding:14px 0 6px; }
+  .qhead { display:flex; gap:10px; align-items:baseline; }
+  .qtext { font-size:17px; font-weight:600; }
+  .kind { color:var(--acc); font-size:13px; border:1px solid var(--line); border-radius:10px; padding:0 8px; }
+  .expect { color:var(--dim); font-size:13px; margin:2px 0 10px; }
+  .cell { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin:8px 0; }
+  .who { display:flex; gap:10px; align-items:center; color:var(--dim); font-size:13px; }
+  .who b { color:var(--text); }
+  .answer { white-space:pre-wrap; margin:6px 0; }
+  .called { color:var(--acc); font-family:Consolas, monospace; font-size:13px; }
+  .error { color:var(--bad); }
+  .checks span { display:inline-block; font-size:12px; margin:2px 6px 2px 0; padding:0 6px; border-radius:8px; border:1px solid var(--line); }
+  .checks .y { color:var(--ok); } .checks .n { color:var(--bad); border-color:#5a2a2a; }
+  .rate { display:flex; gap:6px; align-items:center; margin-top:6px; flex-wrap:wrap; }
+  .rate input { flex:1; min-width:200px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
+  table { border-collapse:collapse; width:100%; margin:10px 0 20px; font-size:14px; }
+  th, td { border-bottom:1px solid var(--line); padding:5px 8px; text-align:left; }
+  th { color:var(--dim); font-weight:500; }
+  textarea { width:100%; height:180px; background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; font:13px Consolas, monospace; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<h1><!--TITLE--></h1>
+<p class="lead">Одни и те же вопросы разным моделям — с подсказкой и командами Джарвиса. Модели скрыты под буквами,
+чтобы имя не влияло на оценку; кнопка ниже их открывает. Оцените ответы, допишите замечания — и скопируйте итог
+из поля внизу в чат. Страница — локальный файл, никуда не отправляется.</p>
+<div class="bar">
+  <button id="reveal">Показать имена моделей</button>
+  <span class="lead" id="progress"></span>
+</div>
+<div id="summary" class="hidden"></div>
+<div id="questions"></div>
+<h2>Итог для чата</h2>
+<textarea id="out" readonly></textarea>
+<script>
+const DATA = /*DATA*/null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// Буквы перемешаны при запуске и записаны в results.json рядом с ответами.
+const models = Object.keys(DATA.letters).sort((a, b) => DATA.letters[a].localeCompare(DATA.letters[b]));
+const letter = (m) => "Модель " + (DATA.letters[m] ?? "?");
+let revealed = false;
+const ratings = {};   // "вопрос|модель" → { mark, note }
+
+// Порядок в каждом вопросе свой (сдвиг на номер вопроса), чтобы место не подсказывало модель.
+function order(qi) {
+  const n = models.length;
+  return models.map((_, i) => models[(i + qi) % n]);
+}
+
+function money(usd) {
+  if (usd == null) return "цена ?";
+  return "$" + (usd < 0.001 ? usd.toFixed(5) : usd.toFixed(4));
+}
+
+function render() {
+  const root = $("questions");
+  root.innerHTML = "";
+  DATA.questions.forEach((q, qi) => {
+    const sec = document.createElement("section");
+    sec.className = "q";
+    sec.innerHTML = `<div class="qhead"><span class="qtext">${esc(q.text)}</span><span class="kind">${esc(q.kind)}</span></div>
+      <div class="expect">Хорошо: ${esc(q.expect || "—")}</div>`;
+    order(qi).forEach((m) => {
+      const c = DATA.cells.find((x) => x.model === m && x.question === q.id);
+      if (!c) return;
+      const key = q.id + "|" + m;
+      const r = ratings[key] || {};
+      const div = document.createElement("div");
+      div.className = "cell";
+      const name = revealed ? `<b>${esc(m)}</b>` : `<b>${letter(m)}</b>`;
+      const time = c.first_ms != null ? `первый текст ${(c.first_ms / 1000).toFixed(1)} с` : "без текста";
+      const called = c.called.map((k) => `→ ${esc(k.command || k.tool)}${k.value != null ? " = " + esc(k.value) : ""}`).join("  ");
+      div.innerHTML = `<div class="who">${name}<span>${time} · всего ${(c.total_ms / 1000).toFixed(1)} с · ${money(c.usd)}</span></div>
+        ${c.error ? `<div class="error">Ошибка: ${esc(c.error)}</div>` : ""}
+        ${c.text ? `<div class="answer">${esc(c.text)}</div>` : ""}
+        ${called ? `<div class="called">${called}</div>` : ""}
+        <div class="checks">${c.checks.map((k) => `<span class="${k.ok ? "y" : "n"}">${k.ok ? "✓" : "✗"} ${esc(k.what)}</span>`).join("")}</div>
+        <div class="rate">
+          <button class="r-good ${r.mark === "отлично" ? "on" : ""}" data-m="отлично">отлично</button>
+          <button class="r-ok ${r.mark === "нормально" ? "on" : ""}" data-m="нормально">нормально</button>
+          <button class="r-bad ${r.mark === "плохо" ? "on" : ""}" data-m="плохо">плохо</button>
+          <input placeholder="замечание (необязательно)" value="${esc(r.note || "")}">
+        </div>`;
+      div.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+        ratings[key] = { ...(ratings[key] || {}), mark: b.dataset.m };
+        div.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+        update();
+      }));
+      div.querySelector("input").addEventListener("input", (e) => {
+        ratings[key] = { ...(ratings[key] || {}), note: e.target.value };
+        update();
+      });
+      sec.appendChild(div);
+    });
+    root.appendChild(sec);
+  });
+}
+
+function summaryTable() {
+  const score = { "отлично": 2, "нормально": 1, "плохо": 0 };
+  const rows = DATA.summary.map((s) => {
+    const marks = Object.entries(ratings).filter(([k, r]) => k.endsWith("|" + s.model) && r.mark);
+    const avg = marks.length ? (marks.reduce((a, [, r]) => a + score[r.mark], 0) / marks.length).toFixed(2) : "—";
+    return `<tr><td>${esc(s.model)}</td><td>${letter(s.model)}</td><td>${avg} (${marks.length})</td>
+      <td>${s.checks_ok}/${s.checks_all}</td><td>${s.median_first_ms != null ? (s.median_first_ms / 1000).toFixed(1) + " с" : "—"}</td>
+      <td>${money(s.usd)}</td><td>${s.errors}</td></tr>`;
+  });
+  $("summary").innerHTML = `<table><tr><th>Модель</th><th>Буква</th><th>Ваша оценка (0–2)</th><th>Проверки</th>
+    <th>Первый текст (медиана)</th><th>Цена за все вопросы</th><th>Ошибки</th></tr>${rows.join("")}</table>`;
+}
+
+function update() {
+  const total = DATA.cells.length;
+  const done = Object.values(ratings).filter((r) => r.mark).length;
+  $("progress").textContent = `оценено ${done} из ${total}`;
+  const lines = [];
+  DATA.questions.forEach((q) => models.forEach((m) => {
+    const r = ratings[q.id + "|" + m];
+    // Пока имена скрыты — только буква (имя модели не подсмотреть); буквы есть в results.json.
+    const who = revealed ? `${DATA.letters[m]} ${m}` : DATA.letters[m];
+    if (r && (r.mark || r.note)) lines.push(`${q.id} | ${who} | ${r.mark || "—"}${r.note ? " | " + r.note : ""}`);
+  }));
+  $("out").value = lines.length ? "Оценки дегустации:\n" + lines.join("\n") : "";
+  if (revealed) summaryTable();
+}
+
+$("reveal").addEventListener("click", () => {
+  revealed = !revealed;
+  $("reveal").textContent = revealed ? "Скрыть имена моделей" : "Показать имена моделей";
+  $("summary").classList.toggle("hidden", !revealed);
+  render();
+  update();
+});
+render();
+update();
+</script>
+</body>
+</html>

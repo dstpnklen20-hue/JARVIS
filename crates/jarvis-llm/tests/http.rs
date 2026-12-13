@@ -271,3 +271,56 @@ fn openai_format_error_body_is_reported() {
         "{err:?}"
     );
 }
+
+/// Сервер, который принял запрос и молчит (перегруженный посредник).
+fn serve_silence() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = stream.read(&mut buf);
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+    url
+}
+
+#[test]
+fn silent_server_hands_the_question_to_the_backup() {
+    use jarvis_llm::backup::WithBackup;
+    use std::time::{Duration, Instant};
+    let main = ClaudeClient::with_url("sk-ant-test".into(), settings(), serve_silence()).unwrap();
+    let (url, _request) = serve_once(
+        "200 OK",
+        "text/event-stream",
+        include_str!("fixtures/text_answer.sse"),
+    );
+    let backup = ClaudeClient::with_url("sk-ant-test".into(), settings(), url).unwrap();
+    let model = WithBackup::new(
+        ("main".into(), Box::new(main)),
+        ("backup".into(), Box::new(backup)),
+        Duration::from_millis(500),
+    );
+    let messages = [json!({"role": "user", "content": "Привет"})];
+    let started = Instant::now();
+    let mut heard = String::new();
+    let turn = model
+        .respond(
+            &Request {
+                system: "s",
+                tools: &[],
+                messages: &messages,
+            },
+            &AtomicBool::new(false),
+            &mut |p| heard.push_str(p),
+        )
+        .unwrap();
+    // Не ждали 90 секунд тайм-аута HTTP: ушли к запасной через полсекунды.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!heard.is_empty());
+    assert_eq!(turn.text, heard);
+}

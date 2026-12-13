@@ -23,6 +23,9 @@ use crate::turn::{AssistantTurn, ToolCall};
 use crate::usage::Usage;
 use crate::{LanguageModel, LlmError, Request};
 
+/// Больше вызовов в одном ответе не бывает; номер больше — ошибка сервера.
+const MAX_CALLS: u64 = 64;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -219,7 +222,14 @@ impl ChunkBuilder {
         let delta = &choice["delta"];
         if let Some(parts) = delta["tool_calls"].as_array() {
             for part in parts {
-                let index = part["index"].as_u64().unwrap_or(0) as usize;
+                let index = part["index"].as_u64().unwrap_or(0);
+                // Номер вызова — от сервера: огромный съел бы всю память.
+                if index >= MAX_CALLS {
+                    return Err(LlmError::Protocol {
+                        what: format!("номер вызова {index} — слишком большой"),
+                    });
+                }
+                let index = index as usize;
                 while self.calls.len() <= index {
                     self.calls.push(PartialCall::default());
                 }
@@ -305,6 +315,16 @@ impl LanguageModel for OpenAiClient {
         cancel: &AtomicBool,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<AssistantTurn, LlmError> {
+        self.respond_watched(request, cancel, on_text, &mut || {})
+    }
+
+    fn respond_watched(
+        &self,
+        request: &Request<'_>,
+        cancel: &AtomicBool,
+        on_text: &mut dyn FnMut(&str),
+        on_alive: &mut dyn FnMut(),
+    ) -> Result<AssistantTurn, LlmError> {
         let response = self
             .http
             .post(&self.url)
@@ -338,6 +358,7 @@ impl LanguageModel for OpenAiClient {
             let Some(event) = reader.next_event().map_err(LlmError::Read)? else {
                 break;
             };
+            on_alive();
             if event.data.trim() == "[DONE]" {
                 break;
             }
@@ -500,5 +521,12 @@ mod tests {
             .accept(r#"{"error":{"type":"server_error","message":"упало"}}"#)
             .unwrap_err();
         assert!(matches!(e, LlmError::Api { ref message, .. } if message == "упало"));
+        // Огромный номер вызова — ошибка, а не попытка занять всю память.
+        let mut b = ChunkBuilder::default();
+        let e = b
+            .accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":4294967295,"function":{"name":"x"}}]}}]}"#)
+            .unwrap_err();
+        assert!(matches!(e, LlmError::Protocol { .. }));
+        assert!(b.calls.is_empty());
     }
 }

@@ -13,6 +13,7 @@ mod record;
 mod say;
 mod settings;
 mod sleep_cli;
+mod taste_run;
 mod tray;
 
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ use jarvis_core::{Config, logging, root};
     name = "jarvis",
     version,
     about = "Джарвис — голосовой ассистент для ПК",
-    group(ArgGroup::new("mode").args(["check", "stop", "restart", "bench", "enroll", "voice_test", "enroll_from", "record", "say", "set_api_key", "forget_api_key", "ask", "sleep"]))
+    group(ArgGroup::new("mode").args(["check", "stop", "restart", "bench", "enroll", "voice_test", "enroll_from", "record", "say", "set_api_key", "forget_api_key", "ask", "sleep", "taste"]))
 )]
 struct Cli {
     /// Проверить окружение, конфиг и модели, напечатать отчёт и выйти.
@@ -56,6 +57,23 @@ struct Cli {
     /// нужен ключ API). Команды, которые она попросит, только называются.
     #[arg(long, value_name = "TEXT")]
     ask: Option<String>,
+
+    /// «Дегустация»: вопросы из tools/taste/questions.toml разным моделям,
+    /// страница для оценки в data/taste/ (платно — доли цента за ответ).
+    #[arg(long)]
+    taste: bool,
+
+    /// Файл вопросов для --taste (по умолчанию tools/taste/questions.toml).
+    #[arg(long, value_name = "FILE", requires = "taste")]
+    questions: Option<PathBuf>,
+
+    /// --taste строго по очереди: дольше, но время ответа честное.
+    #[arg(long, requires = "taste")]
+    sequential: bool,
+
+    /// Модели для --taste через запятую (по умолчанию — набор из десяти).
+    #[arg(long, value_name = "ID,ID", value_delimiter = ',', requires = "taste")]
+    models: Vec<String>,
 
     /// Модель для --ask вместо [llm] model: Claude или id из config/models.toml
     /// (например deepseek-v4.1-flash).
@@ -198,6 +216,15 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
     }
     if let Some(path) = &cli.record {
         return record::run(&config, path, cli.seconds);
+    }
+    if cli.taste {
+        return taste_run::run(
+            &root,
+            &config,
+            &cli.models,
+            cli.questions.as_deref(),
+            cli.sequential,
+        );
     }
     if let Some(question) = &cli.ask {
         return ask::run(&root, &config, question, cli.model.as_deref());

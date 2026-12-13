@@ -223,6 +223,10 @@ pub struct Llm {
     pub max_tokens: u32,
     /// Отвечать ли запасной моделью, если основная откажет по своим правилам.
     pub fallback: bool,
+    /// Запасная модель на случай сбоя или молчания основной; пусто — нет.
+    pub backup_model: String,
+    /// Сколько секунд ждать первого слова основной модели.
+    pub backup_after_secs: u32,
     /// Сколько минут помнить разговор.
     pub memory_mins: u32,
     /// Сколько слов должно быть во фразе, чтобы она ушла в нейросеть.
@@ -290,6 +294,22 @@ pub fn valid_server(server: &str) -> bool {
             && server.len() > "https://".len()
             && !server.contains(char::is_whitespace))
 }
+/// Хост адреса: `https://taynik.store/v1` → `taynik.store`.
+fn host_of(url: &str) -> &str {
+    let rest = url.trim().strip_prefix("https://").unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// Сервер других моделей — у того же посредника, что и `[llm] server`: ключ
+/// API один, и он не должен уйти чужому серверу (например, ключ Anthropic —
+/// посреднику). Пустой — можно всегда.
+pub fn same_intermediary(server: &str, openai_server: &str) -> bool {
+    let openai_server = openai_server.trim();
+    openai_server.is_empty()
+        || (!server.trim().is_empty()
+            && host_of(server).eq_ignore_ascii_case(host_of(openai_server)))
+}
+pub const LLM_BACKUP_AFTER_SECS_RANGE: std::ops::RangeInclusive<u32> = 3..=60;
 pub const LLM_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 256..=8192;
 pub const LLM_MEMORY_MINS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
 pub const LLM_MIN_WORDS_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
@@ -550,6 +570,27 @@ impl Config {
             "llm.openai_server",
             format!(
                 "«{}» — адрес вида https://сервер/v1 или пусто",
+                self.llm.openai_server
+            ),
+        );
+        check(
+            self.llm.backup_model.trim().is_empty() || valid_model_id(&self.llm.backup_model),
+            "llm.backup_model",
+            format!(
+                "«{}» — id модели без пробелов или пусто",
+                self.llm.backup_model
+            ),
+        );
+        check(
+            LLM_BACKUP_AFTER_SECS_RANGE.contains(&self.llm.backup_after_secs),
+            "llm.backup_after_secs",
+            out_of_range(self.llm.backup_after_secs, &LLM_BACKUP_AFTER_SECS_RANGE),
+        );
+        check(
+            same_intermediary(&self.llm.server, &self.llm.openai_server),
+            "llm.openai_server",
+            format!(
+                "«{}» — должен быть у того же посредника, что и [llm] server (ключ API один)",
                 self.llm.openai_server
             ),
         );
@@ -972,6 +1013,50 @@ mod tests {
                 "voice.volume"
             ]
         );
+    }
+
+    #[test]
+    fn backup_model_and_patience_are_checked() {
+        let config = load(None).unwrap();
+        assert_eq!(config.llm.backup_model, "");
+        assert_eq!(config.llm.backup_after_secs, 8);
+        assert!(load(Some("[llm]\nbackup_model = \"claude-haiku-5-5\"\n")).is_ok());
+        for (text, field) in [
+            (
+                "[llm]\nbackup_model = \"claude haiku\"\n",
+                "llm.backup_model",
+            ),
+            ("[llm]\nbackup_after_secs = 2\n", "llm.backup_after_secs"),
+            ("[llm]\nbackup_after_secs = 61\n", "llm.backup_after_secs"),
+        ] {
+            let err = load(Some(text)).unwrap_err();
+            assert!(crate::error_chain(&err).contains(field), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn openai_server_must_belong_to_the_same_intermediary() {
+        assert!(same_intermediary("", ""));
+        assert!(same_intermediary("https://taynik.store/api/ai", ""));
+        assert!(same_intermediary(
+            "https://taynik.store/api/ai",
+            "https://Taynik.store/v1"
+        ));
+        // Напрямую в Anthropic — ключ Anthropic не должен уйти посреднику.
+        assert!(!same_intermediary("", "https://taynik.store/v1"));
+        assert!(!same_intermediary(
+            "https://openrouter.ai/api",
+            "https://taynik.store/v1"
+        ));
+        let err = load(Some("[llm]\nopenai_server = \"https://taynik.store/v1\"\n")).unwrap_err();
+        assert!(
+            crate::error_chain(&err).contains("llm.openai_server"),
+            "{err}"
+        );
+        assert!(load(Some(
+            "[llm]\nserver = \"https://taynik.store/api/ai\"\nopenai_server = \"https://taynik.store/v1\"\n"
+        ))
+        .is_ok());
     }
 
     #[test]

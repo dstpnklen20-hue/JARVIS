@@ -366,6 +366,7 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
             Ok(target @ jarvis_app::brain::ModelTarget::OpenAi { .. }) => {
                 format!("формат OpenAI, через {}", target.url())
             }
+            Err(e) => error_chain(&e),
             _ if llm.server.trim().is_empty() => "напрямую в Anthropic".to_owned(),
             _ => format!("через {}", llm.server.trim()),
         }
@@ -375,7 +376,7 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
     let mut ledger =
         Ledger::open(&crate::hearing::data_dir(root, config), local_now()).priced_by(config);
     let main = jarvis_app::brain::ModelTarget::new(config, jarvis_app::brain::claude_settings(llm))
-        .and_then(|target| target.connect(key));
+        .and_then(|target| target.connect(key.clone()));
     let (main, reached) = probe_item(
         TITLE,
         &format!(
@@ -389,6 +390,28 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
         llm.rub_per_usd,
     );
     let mut items = vec![main];
+    let backup = llm.backup_model.trim();
+    if !backup.is_empty() && backup != llm.model.trim() {
+        // Запасная проверяется всегда: она и нужна, когда основная не отвечает.
+        let mut settings = jarvis_app::brain::settings_for(llm, backup);
+        settings.fallback = false;
+        let model = jarvis_app::brain::ModelTarget::new(config, settings)
+            .and_then(|target| target.connect(key.clone()));
+        items.push(
+            probe_item(
+                "Запасная нейросеть",
+                &format!(
+                    "{backup}, {}; вступает через {} с молчания",
+                    server(backup),
+                    llm.backup_after_secs
+                ),
+                model,
+                &mut ledger,
+                llm.rub_per_usd,
+            )
+            .0,
+        );
+    }
     if config.memory.enabled && config.memory.sleep {
         const SLEEP_TITLE: &str = "Нейросеть «сна»";
         let what = format!(
@@ -396,7 +419,15 @@ fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
             config.memory.model.trim(),
             server(&config.memory.model)
         );
-        items.push(if reached {
+        // Модель «сна» может идти на другой сервер (формат OpenAI) — тогда
+        // связь основной модели о ней ничего не говорит.
+        let target = |model: &str| {
+            jarvis_app::brain::ModelTarget::new(config, jarvis_app::brain::settings_for(llm, model))
+                .ok()
+                .map(|t| t.url().to_owned())
+        };
+        let same_server = target(&llm.model) == target(&config.memory.model);
+        items.push(if reached || !same_server {
             probe_item(
                 SLEEP_TITLE,
                 &what,

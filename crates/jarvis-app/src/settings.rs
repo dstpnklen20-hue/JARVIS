@@ -42,6 +42,8 @@ pub struct SettingsForm {
     pub share_window: bool,
     /// Модель ответов (`[llm] model`).
     pub model: String,
+    /// Запасная модель (`[llm] backup_model`); пусто — нет.
+    pub backup_model: String,
     /// Сервер-посредник (`https://…`); пусто — напрямую в Anthropic.
     pub server: String,
     /// Адрес посредника для моделей формата OpenAI (`https://…/v1`).
@@ -93,6 +95,17 @@ fn model_options(current: &str, catalog: &jarvis_core::catalog::Catalog) -> Vec<
     if !list.iter().any(|item| item["value"] == current) {
         list.push(json!({ "value": current, "label": current }));
     }
+    list
+}
+
+/// Запасная модель: «нет» и те же модели, что для основной.
+fn backup_options(current: &str, catalog: &jarvis_core::catalog::Catalog) -> Vec<Value> {
+    let mut list = vec![json!({ "value": "", "label": "Нет" })];
+    list.extend(
+        model_options(current, catalog)
+            .into_iter()
+            .filter(|item| item["value"] != ""),
+    );
     list
 }
 
@@ -214,6 +227,9 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
         "models": model_options(&config.llm.model, &config.catalog),
         "openai_server": config.llm.openai_server,
         "model": config.llm.model,
+        "backups": backup_options(&config.llm.backup_model, &config.catalog),
+        "backup_model": config.llm.backup_model,
+        "backup_after_secs": config.llm.backup_after_secs,
         "server": config.llm.server,
         "price_factor": config.llm.price_factor,
         "rub_per_usd": config.llm.rub_per_usd,
@@ -267,10 +283,18 @@ pub fn save(
     if !jarvis_core::config::valid_server(form.openai_server.trim()) {
         return Err(unknown("сервер других моделей", form.openai_server.trim()));
     }
+    if !jarvis_core::config::same_intermediary(form.server.trim(), form.openai_server.trim()) {
+        return Err(unknown(
+            "сервер других моделей (должен быть у того же посредника, что и сервер нейросети: ключ один)",
+            form.openai_server.trim(),
+        ));
+    }
     // Модель формата OpenAI без адреса для неё — не отвечала бы.
     let openai_model =
         config.catalog.format_of(form.model.trim()) == jarvis_core::catalog::Format::Openai;
-    if openai_model && form.openai_server.trim().is_empty() {
+    let openai_backup =
+        config.catalog.format_of(form.backup_model.trim()) == jarvis_core::catalog::Format::Openai;
+    if (openai_model || openai_backup) && form.openai_server.trim().is_empty() {
         return Err(unknown(
             "сервер других моделей (нужен для выбранной модели)",
             "пусто",
@@ -424,6 +448,17 @@ fn apply(
         set(&mut doc, "llm", "model", model.into())?;
         changed.push("модель");
     }
+    let backup = form.backup_model.trim();
+    if backup != config.llm.backup_model {
+        if !backup.is_empty()
+            && !jarvis_core::config::is_claude_model(backup)
+            && config.catalog.get(backup).is_none()
+        {
+            return Err(unknown("запасная модель", backup));
+        }
+        set(&mut doc, "llm", "backup_model", backup.into())?;
+        changed.push("запасная модель");
+    }
     if form.share_window != config.llm.share_window {
         set(&mut doc, "llm", "share_window", form.share_window.into())?;
         changed.push("активное окно для нейросети");
@@ -566,6 +601,7 @@ mod tests {
             startup_report: config.general.startup_report.clone(),
             share_window: config.llm.share_window,
             model: config.llm.model.clone(),
+            backup_model: config.llm.backup_model.clone(),
             server: config.llm.server.clone(),
             openai_server: config.llm.openai_server.clone(),
             price_factor: config.llm.price_factor,
@@ -668,12 +704,39 @@ mod tests {
             "DeepSeek V4.1 Flash — дёшево"
         );
         f.model = "deepseek-v4.1-flash".into();
+        f.server = "https://taynik.store/api/ai".into();
         f.openai_server = "https://taynik.store/v1".into();
         let (text, changed) = apply(USER, &with_catalog, &f).unwrap();
-        assert_eq!(changed, ["модель", "сервер других моделей"]);
+        assert_eq!(
+            changed,
+            ["модель", "сервер других моделей", "сервер нейросети"]
+        );
         let new = config(&text);
         assert_eq!(new.llm.model, "deepseek-v4.1-flash");
         assert_eq!(new.llm.openai_server, "https://taynik.store/v1");
+    }
+
+    #[test]
+    fn backup_model_is_written_and_checked() {
+        let mut cfg = config(USER);
+        cfg.catalog = jarvis_core::catalog::Catalog::parse(
+            "[[model]]\nid = \"deepseek-v4.1-flash\"\nname = \"DeepSeek V4.1 Flash\"\nformat = \"openai\"\ninput = 0.015\noutput = 0.06\n",
+        )
+        .unwrap();
+        let mut f = form(&cfg);
+        // В списке — «Нет» первым и модели каталога.
+        let list = backup_options("", &cfg.catalog);
+        assert_eq!(list[0]["value"], "");
+        assert!(list.iter().any(|m| m["value"] == "deepseek-v4.1-flash"));
+        assert_eq!(list.iter().filter(|m| m["value"] == "").count(), 1);
+        f.backup_model = "claude-haiku-5-5".into();
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["запасная модель"]);
+        assert_eq!(config(&text).llm.backup_model, "claude-haiku-5-5");
+        f.backup_model = "no-such-model".into();
+        assert!(apply(USER, &cfg, &f).is_err());
+        f.backup_model = String::new();
+        assert!(apply(USER, &cfg, &f).unwrap().1.is_empty());
     }
 
     #[test]

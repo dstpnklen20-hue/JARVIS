@@ -114,6 +114,16 @@ impl LanguageModel for ClaudeClient {
         cancel: &AtomicBool,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<AssistantTurn, LlmError> {
+        self.respond_watched(request, cancel, on_text, &mut || {})
+    }
+
+    fn respond_watched(
+        &self,
+        request: &Request<'_>,
+        cancel: &AtomicBool,
+        on_text: &mut dyn FnMut(&str),
+        on_alive: &mut dyn FnMut(),
+    ) -> Result<AssistantTurn, LlmError> {
         let mut call = self
             .http
             .post(&self.url)
@@ -149,6 +159,7 @@ impl LanguageModel for ClaudeClient {
             let Some(event) = reader.next_event().map_err(LlmError::Read)? else {
                 break;
             };
+            on_alive();
             if let Some(piece) = builder.accept(&event.event, &event.data)? {
                 on_text(&piece);
             }
