@@ -1,4 +1,4 @@
-//! Уведомления Windows от Джарвиса (задача Клоду, таймеры, самопроверка): показываются в своём
+//! Уведомления Windows от Джарвиса (задача Клоду, таймеры, самопроверка, немой микрофон): показываются в своём
 //! потоке — ядро не ждёт COM. Значок — реактор, записанный в .ico.
 
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub const STARTUP_TAG: &str = "jarvis-startup";
 pub const LIMIT_TAG: &str = "jarvis-limit";
 /// Тихий режим включён.
 pub const QUIET_TAG: &str = "jarvis-quiet";
+/// Микрофон присылает полную тишину (выключен на гарнитуре).
+pub const MIC_TAG: &str = "jarvis-mic";
 
 /// Показать уведомление (в своём потоке; ошибка — в лог).
 pub fn notify(icon: Option<PathBuf>, title: String, body: String, tag: &'static str, silent: bool) {

@@ -6,6 +6,7 @@ pub mod brain;
 pub mod claude_task;
 pub mod lookup;
 pub mod memory;
+pub mod mic_watch;
 pub mod notify;
 pub mod resolver;
 pub mod selfcheck;

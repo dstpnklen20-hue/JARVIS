@@ -15,6 +15,7 @@ pub mod pack;
 pub mod pipeline;
 pub mod player;
 pub mod resample;
+pub mod silence;
 pub mod speaker;
 pub mod stt;
 pub mod tts;

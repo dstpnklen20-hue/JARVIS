@@ -9,6 +9,8 @@
 //!   ([`PipelineEvent::Voice`]): короткое ожидание не обрывает начатую фразу,
 //!   даже если слова ещё не распознаны.
 //! - Пропал микрофон — конвейер сообщает об этом и пытается открыть его снова.
+//! - Микрофон открыт, но присылает ровные нули (выключен на гарнитуре) —
+//!   конвейер сообщает и об этом ([`crate::silence`]).
 //! - Паника внутри конвейера не роняет приложение: поток перезапускается.
 
 use std::collections::VecDeque;
@@ -24,6 +26,7 @@ use crate::capture::Capture;
 use crate::engines::{self, Engines};
 use crate::models::SpeechModels;
 use crate::resample::{MODEL_RATE, StreamResampler};
+use crate::silence::{Change, SilenceWatch};
 use crate::speaker::{SpeakerEncoder, Voiceprint};
 use crate::stt::{SherpaStt, SpeechToText, Transcript};
 use crate::vad::{Vad, VadSettings};
@@ -94,6 +97,17 @@ pub enum PipelineEvent {
     },
     /// Микрофон недоступен; конвейер будет пробовать снова.
     CaptureLost(String),
+    /// Микрофон открыт, но `secs` секунд присылает цифровую тишину (ровные
+    /// нули) — скорее всего, выключен на гарнитуре или гарнитура выключена.
+    MicSilent {
+        device: String,
+        secs: u64,
+    },
+    /// Первый звук после открытия микрофона: он точно жив.
+    MicAlive,
+    /// После [`PipelineEvent::MicSilent`] микрофон снова слышит звук
+    /// (первый звук — [`PipelineEvent::MicAlive`] в этом случае нет).
+    MicRestored,
     /// Ошибка, после которой конвейер не работает (не загрузились модели и т. п.).
     Fatal(String),
 }
@@ -262,6 +276,8 @@ struct Worker<'a> {
     /// о речи судим только по распознанным словам).
     vad: Option<Vad>,
     last_voice: Option<Instant>,
+    /// Сторож цифровой тишины (сырые отсчёты микрофона, до заглушки).
+    silence: SilenceWatch,
     history: VecDeque<f32>,
     scratch: Vec<f32>,
     resampled: Vec<f32>,
@@ -321,6 +337,7 @@ fn worker(
         speaker,
         vad,
         last_voice: None,
+        silence: SilenceWatch::new(MODEL_RATE),
         history: VecDeque::with_capacity(MODEL_RATE as usize * HISTORY_SECS),
         scratch: Vec::new(),
         resampled: Vec::new(),
@@ -396,6 +413,8 @@ impl Worker<'_> {
                     Ok(opened) => {
                         lost_reported = false;
                         dropped_seen = 0;
+                        self.silence
+                            .reopened(opened.0.sample_rate(), opened.0.device_name());
                         capture = Some(opened);
                     }
                     Err(e) => {
@@ -436,6 +455,17 @@ impl Worker<'_> {
             if n == 0 {
                 std::thread::sleep(IDLE_WAIT);
                 continue;
+            }
+            match self.silence.feed(&self.scratch[..n]) {
+                Some(Change::Silent { secs }) => {
+                    (self.events)(PipelineEvent::MicSilent {
+                        device: cap.device_name().to_owned(),
+                        secs,
+                    });
+                }
+                Some(Change::Alive) => (self.events)(PipelineEvent::MicAlive),
+                Some(Change::Restored) => (self.events)(PipelineEvent::MicRestored),
+                None => {}
             }
             self.resampled.clear();
             let resampled = &mut self.resampled;

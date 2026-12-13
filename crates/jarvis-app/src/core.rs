@@ -24,6 +24,7 @@ use jarvis_app::claude_task::{
     self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
 };
 use jarvis_app::memory::{DayLog, Memory};
+use jarvis_app::mic_watch::{MicWatch, SpeakState};
 use jarvis_app::notify;
 use jarvis_app::resolver::{
     BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
@@ -494,6 +495,9 @@ pub struct Core {
     waker: Waker,
     /// Слух сообщил о проблеме — показываем её, пока не наладится.
     problem: Option<String>,
+    /// Немой микрофон: неполадка в трее (переоткрытие микрофона её не снимает,
+    /// в отличие от `problem`), фраза голосом, ожидание «всё в норме».
+    mic: MicWatch,
     ready: bool,
     speech: Option<Speech>,
     /// Голос загружен — вопрос звучит синтезом, а не фразой из пакета.
@@ -692,6 +696,7 @@ impl Core {
             ui: p.ui,
             waker: p.waker,
             problem: None,
+            mic: MicWatch::new(p.config.audio.warn_silent_mic),
             ready: false,
             speech,
             speech_ready: false,
@@ -812,6 +817,7 @@ impl Core {
         self.tick_claude(now);
         self.tick_timers(now);
         self.tick_startup(now);
+        self.tick_mic_notice();
         self.tick_sleep(now);
         if self.text_window_close_at.is_some_and(|at| now >= at) {
             self.text_window_close_at = None;
@@ -856,6 +862,8 @@ impl Core {
                     "модели загружены и прогреты"
                 );
                 self.ready = true;
+                // Поток слуха (заново после сбоя) — его сторож прежнего не помнит.
+                self.mic.on_restart();
                 if let Some(check) = self.startup.as_mut() {
                     check.models_ready();
                 }
@@ -870,6 +878,7 @@ impl Core {
                 sample_rate,
             } => {
                 tracing::info!(%device, sample_rate, "слушаю");
+                self.mic.on_listening();
                 if let Some(check) = self.startup.as_mut() {
                     check.mic(None);
                 }
@@ -906,6 +915,30 @@ impl Core {
                     check.mic(Some(why.clone()));
                 }
                 self.problem = Some(why);
+                self.refresh_ui();
+            }
+            PipelineEvent::MicAlive => {
+                tracing::debug!("микрофон прислал звук");
+                self.mic.on_alive();
+            }
+            PipelineEvent::MicSilent { device, secs } => {
+                tracing::warn!(%device, secs, "микрофон присылает полную тишину — выключен на гарнитуре?");
+                if let Some(warning) = self.mic.on_silent(&device, secs, self.quiet) {
+                    // Без звука — только если следом прозвучит фраза.
+                    let silent = !self.quiet && self.speech.is_some();
+                    notify::notify(
+                        self.toast_icon.clone(),
+                        warning.title,
+                        warning.body,
+                        notify::MIC_TAG,
+                        silent,
+                    );
+                }
+                self.refresh_ui();
+            }
+            PipelineEvent::MicRestored => {
+                tracing::info!("микрофон снова слышит звук");
+                self.mic.on_restored();
                 self.refresh_ui();
             }
             PipelineEvent::Fatal(why) => {
@@ -2479,6 +2512,15 @@ impl Core {
         if self.startup_report.is_none() || !self.free_to_speak() {
             return;
         }
+        // «Все системы в норме» — когда микрофон прислал хоть звук (или стало
+        // ясно, что молчит): иначе «всё в норме», а следом «микрофон молчит».
+        if let Some((report, started)) = &self.startup_report
+            && report.is_ok()
+            && self.mic.hold_all_ok()
+            && now.saturating_duration_since(*started) <= jarvis_app::selfcheck::ALL_OK_LATEST
+        {
+            return;
+        }
         let Some((report, started)) = self.startup_report.take() else {
             return;
         };
@@ -2486,6 +2528,8 @@ impl Core {
             let text = report.speech();
             tracing::info!(%text, "самопроверка — вслух");
             self.say_or(Some(Reply::Failed), &text);
+        } else if self.mic.is_silent() {
+            tracing::info!("самопроверка: «всё в норме» не говорю — микрофон молчит");
         } else if now.saturating_duration_since(started) <= jarvis_app::selfcheck::ALL_OK_LATEST {
             tracing::info!("самопроверка — вслух: все системы в норме");
             if self.pack.variants(Reply::AllOk).is_empty() {
@@ -2493,6 +2537,20 @@ impl Core {
             } else {
                 self.play(Reply::AllOk);
             }
+        }
+    }
+
+    /// Предупреждение о немом микрофоне — вслух, когда Джарвис свободен и
+    /// голос загружен (уведомление уже показано). Самопроверка при запуске — раньше.
+    fn tick_mic_notice(&mut self) {
+        let state = SpeakState {
+            free: self.free_to_speak(),
+            voice_loading: self.speech.is_some() && !self.speech_ready,
+            startup_pending: self.startup.is_some() || self.startup_report.is_some(),
+        };
+        if let Some(text) = self.mic.take_notice(state) {
+            tracing::info!(%text, "немой микрофон — вслух");
+            self.say_or(None, text);
         }
     }
 
@@ -2796,6 +2854,7 @@ impl Core {
             self.speaking = None;
             self.alarms.clear();
             self.alarm_speech = None;
+            self.mic.drop_notice();
             self.quiet = true;
             notify::notify(
                 self.toast_icon.clone(),
@@ -3971,7 +4030,8 @@ impl Core {
     }
 
     fn refresh_ui(&self) {
-        let indicator = match (&self.state, &self.problem, self.ready) {
+        let problem = self.problem.as_ref().or(self.mic.problem());
+        let indicator = match (&self.state, problem, self.ready) {
             (State::Paused, _, _) => Indicator::Paused,
             (_, Some(why), _) => Indicator::Problem(why.clone()),
             (_, None, false) => Indicator::Starting,
