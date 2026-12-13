@@ -183,7 +183,16 @@ pub fn has_markup(text: &str) -> bool {
         })
 }
 
-/// Для поиска ожидаемого: строчные, без пробелов внутри чисел («225 000»).
+/// Символы кода, которые голос не прочтёт: скобки `[]{}`, `=`, `<>`, `|`,
+/// `\`, `::` и вызов `слово(` без пробела.
+pub fn has_code_symbols(text: &str) -> bool {
+    text.contains(['[', ']', '{', '}', '=', '<', '>', '|', '\\'])
+        || text.contains("::")
+        || text
+            .char_indices()
+            .any(|(i, c)| c == '(' && text[..i].chars().last().is_some_and(char::is_alphanumeric))
+}
+
 /// Слова текста через пробел, с пробелом по краям: строчные, «ё» → «е»,
 /// разряды числа склеены («225 000» → «225000»), знаки — разделители.
 fn words(text: &str) -> String {
@@ -239,6 +248,10 @@ pub fn checks(q: &Question, text: &str, called: &[Called], error: bool) -> Vec<C
         out.push(Check {
             ok: !has_markup(text),
             what: "без разметки".into(),
+        });
+        out.push(Check {
+            ok: !has_code_symbols(text),
+            what: "без символов кода".into(),
         });
         let limit = if q.long { LONG_WORDS } else { SHORT_WORDS };
         out.push(Check {
@@ -588,6 +601,13 @@ mod tests {
             "Двести двадцать пять тысяч рублей, сэр. В 2026 году."
         ));
         assert!(!has_markup("Срез с шагом минус один, сэр."));
+        assert!(has_code_symbols("срезом строка[::-1]"));
+        assert!(has_code_symbols("текст = \"Привет\""));
+        assert!(has_code_symbols("через reversed(s)"));
+        assert!(!has_code_symbols(
+            "Срез с шагом минус один (самый короткий путь), сэр."
+        ));
+        assert!(!has_code_symbols("Функция СУММ — выделите столбец, сэр."));
     }
 
     #[test]
