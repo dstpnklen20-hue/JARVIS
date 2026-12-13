@@ -1,13 +1,38 @@
-//! Ключ API — только в хранилище секретов ОС (Windows: Диспетчер учётных
-//! данных), никогда в коде, конфигах и логах.
+//! Ключи — нейросети и поиска (Tavily) — только в хранилище секретов ОС
+//! (Windows: Диспетчер учётных данных), никогда в коде, конфигах и логах.
 
 use crate::LlmError;
 
 const SERVICE: &str = "jarvis";
 const ACCOUNT: &str = "anthropic-api-key";
+const SEARCH_ACCOUNT: &str = "tavily-api-key";
 
 fn entry() -> Result<keyring::Entry, LlmError> {
     keyring::Entry::new(SERVICE, ACCOUNT).map_err(LlmError::Keyring)
+}
+
+fn search_entry() -> Result<keyring::Entry, LlmError> {
+    keyring::Entry::new(SERVICE, SEARCH_ACCOUNT).map_err(LlmError::Keyring)
+}
+
+/// Ключ поиска (Tavily), если сохранён.
+pub fn search_key() -> Result<Option<String>, LlmError> {
+    read(&search_entry()?)
+}
+
+pub fn save_search_key(key: &str) -> Result<(), LlmError> {
+    search_entry()?.set_password(key).map_err(LlmError::Keyring)
+}
+
+/// `true` — ключ был и удалён.
+pub fn forget_search_key() -> Result<bool, LlmError> {
+    delete(&search_entry()?)
+}
+
+/// Похоже ли на ключ Tavily: `tvly-…`, латиница, цифры и знаки, без пробелов.
+pub fn looks_like_search_key(key: &str) -> bool {
+    let key = key.trim();
+    key.starts_with("tvly-") && key.len() >= 20 && key.chars().all(|c| c.is_ascii_graphic())
 }
 
 /// Ключ, если сохранён.
@@ -66,6 +91,19 @@ mod tests {
         assert!(!looks_like_server_key("sk-смс-1234567890123456789"));
         assert!(!looks_like_server_key("short"));
         assert!(!looks_like_key(&format!("sk-ant- {}", "x".repeat(40))));
+        assert!(looks_like_search_key(&format!(
+            "tvly-dev-{}",
+            "x".repeat(24)
+        )));
+        assert!(!looks_like_search_key(&format!(
+            "sk-ant-{}",
+            "x".repeat(40)
+        )));
+        assert!(!looks_like_search_key("tvly-short"));
+        assert!(!looks_like_search_key(&format!(
+            "tvly-{} x",
+            "x".repeat(24)
+        )));
     }
 
     /// Настоящее хранилище Windows, отдельная тестовая запись (не ключ Джарвиса).

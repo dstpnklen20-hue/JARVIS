@@ -56,6 +56,10 @@ pub enum PageMsg {
     ApiKey {
         key: String,
     },
+    /// Ключ поиска (Tavily): в лог не пишется.
+    SearchKey {
+        key: String,
+    },
     /// «Сохранить» на вкладке «Настройки» (поля — `settings::SettingsForm`).
     Settings(Value),
     /// «Перезапустить» после сохранения настроек.
@@ -99,6 +103,7 @@ impl PageMsg {
             PageMsg::Autostart { .. } => "autostart",
             PageMsg::Permission { .. } => "permission",
             PageMsg::ApiKey { .. } => "api_key",
+            PageMsg::SearchKey { .. } => "search_key",
             PageMsg::Settings(_) => "settings",
             PageMsg::Restart => "restart",
             PageMsg::SaveCommand(_) => "save_command",
@@ -705,6 +710,9 @@ mod tests {
     fn page_messages_parse_and_hide_key_from_log_name() {
         let msg: PageMsg = serde_json::from_str(r#"{"type":"api_key","key":"sk-secret"}"#).unwrap();
         assert_eq!(msg.kind(), "api_key");
+        let msg: PageMsg =
+            serde_json::from_str(r#"{"type":"search_key","key":"tvly-secret"}"#).unwrap();
+        assert_eq!(msg.kind(), "search_key");
         let msg: PageMsg =
             serde_json::from_str(r#"{"type":"permission","id":"open_youtube","value":"always"}"#)
                 .unwrap();

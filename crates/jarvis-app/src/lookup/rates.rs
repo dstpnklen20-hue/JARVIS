@@ -346,6 +346,7 @@ mod tests {
                 geocoding: String::new(),
                 forecast: String::new(),
                 rates: format!("{}/scripts/XML_daily.asp", cbr.base),
+                ..Endpoints::default()
             },
         )
         .unwrap();

@@ -359,6 +359,33 @@ fn check_search(config: &Config) -> Item {
             Err(why) => format!("{name}: {why}"),
         })
         .collect();
+    let mut notes: Vec<String> = notes;
+    let mut status_warn = false;
+    // Поиск: остаток кредитов (запрос `/usage` их не тратит).
+    match lookups.search_usage() {
+        Ok(Some(usage)) => {
+            let left = match usage.limit {
+                Some(limit) => format!(
+                    "использовано {} из {limit}, осталось {}",
+                    usage.used,
+                    limit.saturating_sub(usage.used)
+                ),
+                None => format!("использовано {}", usage.used),
+            };
+            notes.push(format!("поиск (Tavily): ключ принят, {left}"));
+        }
+        Ok(None) => {
+            status_warn = true;
+            notes.push(
+                "поиск (Tavily): ключа нет — окно «Настройки → Ключ поиска» или jarvis --set-search-key"
+                    .to_owned(),
+            );
+        }
+        Err(why) => {
+            status_warn = true;
+            notes.push(format!("поиск (Tavily): {why}"));
+        }
+    }
     let city = config.search.city.trim();
     let city = if city.is_empty() {
         "город для погоды не задан — Джарвис спросит".to_owned()
@@ -366,11 +393,12 @@ fn check_search(config: &Config) -> Item {
         format!("город для погоды: {city}")
     };
     let status = match failed {
+        0 if status_warn => Status::Warn,
         0 => Status::Ok,
         n if n == results.len() => Status::Fail,
         _ => Status::Warn,
     };
-    Item::new(status, TITLE, format!("погода и курсы ЦБ; {city}")).with_notes(notes)
+    Item::new(status, TITLE, format!("погода, курсы ЦБ, поиск; {city}")).with_notes(notes)
 }
 
 fn check_llm(root: &Path, config: &Config) -> Vec<Item> {

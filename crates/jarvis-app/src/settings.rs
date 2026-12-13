@@ -206,6 +206,7 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
             .map(|name| json!({ "value": name, "label": title_case(&name) })),
     );
     let has_key = matches!(jarvis_llm::secrets::api_key(), Ok(Some(_)));
+    let has_search_key = matches!(jarvis_llm::secrets::search_key(), Ok(Some(_)));
     json!({ "settings": {
         "mics": mics,
         "mic": mic,
@@ -218,6 +219,7 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
         "show_window": config.llm.show_window,
         "autostart": autostart,
         "has_key": has_key,
+        "has_search_key": has_search_key,
         "follow_up_secs": config.session.follow_up_secs,
         "emergency_stop": config.hotkeys.emergency_stop,
         "dry_run": config.general.dry_run,

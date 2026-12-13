@@ -1836,6 +1836,7 @@ dependencies = [
  "anyhow",
  "clap",
  "cpal",
+ "idna",
  "jarvis-actions",
  "jarvis-audio",
  "jarvis-core",

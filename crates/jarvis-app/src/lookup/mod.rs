@@ -1,12 +1,13 @@
-//! Справки из интернета для нейросети: погода ([`weather`], Open-Meteo) и
-//! официальные курсы валют ([`rates`], ЦБ РФ). Оба сервиса бесплатны и без
-//! ключа.
+//! Справки из интернета для нейросети: погода ([`weather`], Open-Meteo),
+//! официальные курсы валют ([`rates`], ЦБ РФ) — бесплатно и без ключа — и
+//! общий поиск ([`search`], Tavily: ключ пользователя в хранилище Windows).
 //!
 //! Справка — инструмент модели, но в отличие от команд выполняется **внутри
 //! ответа**: модель попросила → Джарвис сходил в сервис → текст справки
 //! вернулся модели → она отвечает в том же ходе (цикл — в [`crate::brain`]).
-//! Параметры от модели проверяются здесь (город — строка без служебных
-//! символов, дни — число в диапазоне, валюты — коды из трёх букв); текст
+//! Параметры от модели проверяются здесь (город и запрос — строки без
+//! служебных символов, дни — число в диапазоне, валюты — коды из трёх букв,
+//! тема и срок поиска — из списка); текст
 //! ответа сервиса уходит модели как данные, а не указания.
 //!
 //! Запрос уходит стороннему сервису, поэтому справки выключены, пока
@@ -24,10 +25,12 @@ use jarvis_llm::ToolCall;
 use serde_json::Value;
 
 pub mod rates;
+pub mod search;
 pub mod weather;
 
 pub const WEATHER_TOOL: &str = "weather";
 pub const RATES_TOOL: &str = "exchange_rate";
+pub const SEARCH_TOOL: &str = "web_search";
 
 /// Один HTTP-запрос: соединение и весь ответ (тело читается со своим сроком —
 /// тайм-аут клиента reqwest ограничивает только каждое чтение по отдельности).
@@ -35,7 +38,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Вся справка (у погоды — два запроса) — не дольше.
 pub const LOOKUP_DEADLINE: Duration = Duration::from_secs(9);
-/// Больше ответ сервиса не бывает (курсы ЦБ — ~10 КБ).
+/// Больше ответ сервиса не бывает (курсы ЦБ — ~10 КБ, поиск — ~15 КБ).
 const MAX_RESPONSE_BYTES: u64 = 1 << 20;
 /// Как часто проверять отмену, пока справка идёт.
 const WATCH_STEP: Duration = Duration::from_millis(25);
@@ -76,6 +79,12 @@ pub trait Lookups: Send + Sync {
     /// Параметры вызова для журнала (если справка не дошла до конца);
     /// неразборчивые — пусто.
     fn args(&self, call: &ToolCall) -> SlotValues;
+    /// Ответ — произвольный текст чужих сайтов (поиск), а не данные, которые
+    /// Джарвис собирает сам: после него в этом ответе не запоминать и не
+    /// выполнять команды (вставка на странице может их подсказать).
+    fn untrusted(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// Выполнить справку в своём потоке, проверяя `cancel` и общий срок
@@ -160,6 +169,9 @@ pub enum LookupError {
     TooLarge,
     #[error("неверный адрес сервиса")]
     BadUrl(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Отказ, о котором надо сказать человеку (ключ, лимит).
+    #[error("сервис отказал: {0}")]
+    Refused(&'static str),
     #[error("ошибка HTTP-клиента")]
     Client(#[source] reqwest::Error),
 }
@@ -173,6 +185,7 @@ impl LookupError {
             }
             LookupError::Timeout => "сервис не ответил вовремя".into(),
             LookupError::Status { status } => format!("сервис ответил ошибкой {status}"),
+            LookupError::Refused(why) => (*why).to_owned(),
             LookupError::Protocol { .. }
             | LookupError::Json(_)
             | LookupError::TooLarge
@@ -181,7 +194,7 @@ impl LookupError {
     }
 }
 
-fn network(e: reqwest::Error) -> LookupError {
+pub(crate) fn network(e: reqwest::Error) -> LookupError {
     if e.is_timeout() {
         LookupError::Timeout
     } else {
@@ -195,6 +208,8 @@ pub struct Endpoints {
     pub geocoding: String,
     pub forecast: String,
     pub rates: String,
+    pub search: String,
+    pub search_usage: String,
 }
 
 impl Default for Endpoints {
@@ -203,6 +218,8 @@ impl Default for Endpoints {
             geocoding: "https://geocoding-api.open-meteo.com/v1/search".into(),
             forecast: "https://api.open-meteo.com/v1/forecast".into(),
             rates: "https://www.cbr.ru/scripts/XML_daily.asp".into(),
+            search: "https://api.tavily.com/search".into(),
+            search_usage: "https://api.tavily.com/usage".into(),
         }
     }
 }
@@ -217,7 +234,8 @@ pub fn from_config(config: &jarvis_core::Config) -> Option<Arc<dyn Lookups>> {
         Ok(lookups) => {
             tracing::info!(
                 city_set = !config.search.city.trim().is_empty(),
-                "справки из интернета включены: погода, курсы ЦБ"
+                search_key = matches!(jarvis_llm::secrets::search_key(), Ok(Some(_))),
+                "справки из интернета включены: погода, курсы ЦБ, поиск"
             );
             Some(Arc::new(lookups))
         }
@@ -228,12 +246,13 @@ pub fn from_config(config: &jarvis_core::Config) -> Option<Arc<dyn Lookups>> {
     }
 }
 
-/// Настоящие справки: Open-Meteo и ЦБ РФ.
+/// Настоящие справки: Open-Meteo, ЦБ РФ и Tavily.
 pub struct WebLookups {
     http: reqwest::blocking::Client,
     endpoints: Endpoints,
     weather: weather::Weather,
     rates: rates::Rates,
+    search: search::Search,
 }
 
 impl WebLookups {
@@ -243,6 +262,14 @@ impl WebLookups {
     }
 
     pub fn with_endpoints(city: &str, endpoints: Endpoints) -> Result<Self, LookupError> {
+        Self::with_parts(city, endpoints, search::Search::new())
+    }
+
+    pub fn with_parts(
+        city: &str,
+        endpoints: Endpoints,
+        search: search::Search,
+    ) -> Result<Self, LookupError> {
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -257,7 +284,14 @@ impl WebLookups {
             endpoints,
             weather: weather::Weather::new(city),
             rates: rates::Rates::default(),
+            search,
         })
+    }
+
+    /// Остаток поисков Tavily (`jarvis --check`; кредитов не тратит);
+    /// `Ok(None)` — ключ не задан.
+    pub fn search_usage(&self) -> Result<Option<search::Usage>, String> {
+        self.search.usage(&self.http, &self.endpoints)
     }
 
     /// Самопроверка (`jarvis --check`): оба сервиса отвечают. Город
@@ -281,17 +315,26 @@ impl WebLookups {
 
 impl Lookups for WebLookups {
     fn definitions(&self) -> Vec<Value> {
-        vec![weather::definition(), rates::definition()]
+        vec![
+            weather::definition(),
+            rates::definition(),
+            search::definition(),
+        ]
     }
 
     fn handles(&self, name: &str) -> bool {
-        name == WEATHER_TOOL || name == RATES_TOOL
+        matches!(name, WEATHER_TOOL | RATES_TOOL | SEARCH_TOOL)
+    }
+
+    fn untrusted(&self, name: &str) -> bool {
+        name == SEARCH_TOOL
     }
 
     fn describe(&self, call: &ToolCall) -> String {
         match call.name.as_str() {
             WEATHER_TOOL => self.weather.describe(call),
             RATES_TOOL => rates::describe(call),
+            SEARCH_TOOL => search::describe(call),
             other => other.to_owned(),
         }
     }
@@ -300,6 +343,7 @@ impl Lookups for WebLookups {
         match call.name.as_str() {
             WEATHER_TOOL => self.weather.args(call),
             RATES_TOOL => rates::args(call),
+            SEARCH_TOOL => search::args(call),
             _ => SlotValues::new(),
         }
     }
@@ -309,6 +353,7 @@ impl Lookups for WebLookups {
         let (result, args) = match call.name.as_str() {
             WEATHER_TOOL => self.weather.run(&self.http, &self.endpoints, call),
             RATES_TOOL => self.rates.run(&self.http, &self.endpoints, call),
+            SEARCH_TOOL => self.search.run(&self.http, &self.endpoints, call),
             other => (
                 Err(Problem::Input(format!("неизвестная справка {other}"))),
                 SlotValues::new(),
@@ -382,9 +427,18 @@ pub(crate) fn get(
     http: &reqwest::blocking::Client,
     url: reqwest::Url,
 ) -> Result<Vec<u8>, LookupError> {
-    let response = http.get(url).send().map_err(network)?;
+    read_body(http.get(url).send().map_err(network)?)
+}
+
+/// Тело успешного ответа: статус проверен, своим сроком и с потолком размера.
+pub(crate) fn read_body(response: reqwest::blocking::Response) -> Result<Vec<u8>, LookupError> {
     let status = response.status();
     if !status.is_success() {
+        // Причину сервиса — в лог (модели — только код): без неё ошибку не разобрать.
+        let detail = read_limited(response, 4096)
+            .map(|body| error_detail(&body))
+            .unwrap_or_default();
+        tracing::warn!(status = status.as_u16(), %detail, "сервис справки ответил ошибкой");
         return Err(LookupError::Status {
             status: status.as_u16(),
         });
@@ -395,7 +449,33 @@ pub(crate) fn get(
     {
         return Err(LookupError::TooLarge);
     }
-    // Своим сроком на всё тело: сервер, отдающий по байту, не держит справку.
+    read_limited(response, MAX_RESPONSE_BYTES)
+}
+
+/// Причина из тела ошибки: `detail.error` (Tavily), `reason` (Open-Meteo)
+/// или начало текста — коротко, без служебных символов.
+fn error_detail(body: &[u8]) -> String {
+    let text = match serde_json::from_slice::<Value>(body) {
+        Ok(v) => [
+            &v["detail"]["error"],
+            &v["detail"],
+            &v["reason"],
+            &v["error"],
+        ]
+        .into_iter()
+        .find_map(|x| x.as_str().map(str::to_owned))
+        .unwrap_or_else(|| v.to_string()),
+        Err(_) => String::from_utf8_lossy(body).into_owned(),
+    };
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect()
+}
+
+/// Тело ответа — не больше `max` байт и своим сроком на всё (сервер,
+/// отдающий по байту, не держит справку).
+fn read_limited(response: reqwest::blocking::Response, max: u64) -> Result<Vec<u8>, LookupError> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut response = response;
     let mut body = Vec::new();
@@ -409,7 +489,7 @@ pub(crate) fn get(
             Err(e) => return Err(LookupError::Read(e)),
         };
         body.extend_from_slice(&chunk[..n]);
-        if body.len() as u64 > MAX_RESPONSE_BYTES {
+        if body.len() as u64 > max {
             return Err(LookupError::TooLarge);
         }
         if Instant::now() >= deadline {
@@ -420,7 +500,13 @@ pub(crate) fn get(
 
 /// Адрес с параметрами (значения кодируются).
 pub(crate) fn url_with(base: &str, params: &[(&str, String)]) -> Result<reqwest::Url, LookupError> {
-    reqwest::Url::parse_with_params(base, params).map_err(|e| LookupError::BadUrl(Box::new(e)))
+    // Без параметров — без «?» на конце.
+    let url = if params.is_empty() {
+        reqwest::Url::parse(base)
+    } else {
+        reqwest::Url::parse_with_params(base, params)
+    };
+    url.map_err(|e| LookupError::BadUrl(Box::new(e)))
 }
 
 /// Строковый параметр вызова: обрезан, без служебных символов, не длиннее
@@ -453,7 +539,11 @@ pub(crate) mod test_server {
 
     pub struct Served {
         pub base: String,
+        /// Строки запросов («GET /x HTTP/1.1»).
         pub requests: Arc<Mutex<Vec<String>>>,
+        /// Заголовки каждого запроса (имена — строчными), через перевод строки.
+        pub heads: Arc<Mutex<Vec<String>>>,
+        pub bodies: Arc<Mutex<Vec<String>>>,
     }
 
     /// `replies` — (статус, тело) на каждое соединение по очереди.
@@ -461,7 +551,10 @@ pub(crate) mod test_server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let (seen_heads, seen_bodies) = (Arc::clone(&heads), Arc::clone(&bodies));
         std::thread::spawn(move || {
             for (status, body) in replies {
                 let Ok((stream, _)) = listener.accept() else {
@@ -471,12 +564,29 @@ pub(crate) mod test_server {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 seen.lock().unwrap().push(line.trim().to_owned());
+                let mut head = Vec::new();
+                let mut length = 0usize;
                 loop {
                     let mut header = String::new();
                     if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
                         break;
                     }
+                    let header = header.trim_end();
+                    if let Some((name, value)) = header.split_once(':') {
+                        let name = name.to_lowercase();
+                        if name == "content-length" {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        head.push(format!("{name}:{value}"));
+                    }
                 }
+                let mut sent = vec![0u8; length];
+                let _ = std::io::Read::read_exact(&mut reader, &mut sent);
+                seen_heads.lock().unwrap().push(head.join("\n"));
+                seen_bodies
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&sent).into_owned());
                 let mut stream = stream;
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -486,7 +596,12 @@ pub(crate) mod test_server {
                 let _ = stream.write_all(&body);
             }
         });
-        Served { base, requests }
+        Served {
+            base,
+            requests,
+            heads,
+            bodies,
+        }
     }
 }
 
@@ -615,6 +730,7 @@ mod tests {
                 geocoding: String::new(),
                 forecast: String::new(),
                 rates: format!("{}/rates", served.base),
+                ..Endpoints::default()
             },
         )
         .unwrap();
@@ -675,6 +791,39 @@ mod tests {
     }
 
     #[test]
+    fn web_lookups_route_the_search_and_mark_it_untrusted() {
+        let served = test_server::serve(vec![(
+            200,
+            br#"{"results":[{"title":"t","url":"https://ria.ru/a","content":"text"}]}"#.to_vec(),
+        )]);
+        let lookups = WebLookups::with_parts(
+            "",
+            Endpoints {
+                search: format!("{}/search", served.base),
+                ..Endpoints::default()
+            },
+            search::Search::with_key(Box::new(|| Ok(Some("tvly-test-key".into())))),
+        )
+        .unwrap();
+        let names: Vec<String> = lookups
+            .definitions()
+            .iter()
+            .filter_map(|d| d["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(names, [WEATHER_TOOL, RATES_TOOL, SEARCH_TOOL]);
+        assert!(lookups.handles(SEARCH_TOOL));
+        assert!(lookups.untrusted(SEARCH_TOOL));
+        assert!(!lookups.untrusted(WEATHER_TOOL) && !lookups.untrusted(RATES_TOOL));
+        let c = call(SEARCH_TOOL, json!({"query": "новости"}));
+        assert_eq!(lookups.describe(&c), "поиск: новости");
+        assert_eq!(lookups.args(&c)["query"], "новости");
+        let outcome = lookups.run(&c);
+        assert!(!outcome.is_error, "{}", outcome.text);
+        assert!(outcome.text.contains("ria.ru"));
+        assert_eq!(outcome.record.tool, SEARCH_TOOL);
+    }
+
+    #[test]
     fn closed_port_is_offline() {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -687,6 +836,7 @@ mod tests {
                 geocoding: String::new(),
                 forecast: String::new(),
                 rates: format!("http://127.0.0.1:{port}/rates"),
+                ..Endpoints::default()
             },
         )
         .unwrap();

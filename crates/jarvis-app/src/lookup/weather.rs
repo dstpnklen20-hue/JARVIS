@@ -556,6 +556,7 @@ mod tests {
                 geocoding: format!("{}/v1/search", geo.base),
                 forecast: format!("{}/v1/forecast", forecast.base),
                 rates: String::new(),
+                ..Endpoints::default()
             },
         )
         .unwrap();
@@ -592,6 +593,7 @@ mod tests {
                 geocoding: geo.base.clone(),
                 forecast: String::new(),
                 rates: String::new(),
+                ..Endpoints::default()
             },
         )
         .unwrap();

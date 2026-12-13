@@ -291,6 +291,9 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                         let note = save_api_key(&key);
                         w.update(&json!({ "key_note": note, "status": { "ai": crate::main_window::ai_status(&window_config, model.llm_spend.as_deref()) } }));
                     }
+                    PageMsg::SearchKey { key } => {
+                        w.update(&json!({ "search_key_note": save_search_key(&key) }));
+                    }
                     PageMsg::Commands => {
                         let _ = core_tx.send(CoreMsg::WindowCommands);
                     }
@@ -558,6 +561,25 @@ fn save_api_key(key: &str) -> String {
         }
         Err(e) => {
             tracing::error!(error = %jarvis_core::error_chain(&e), "ключ API не сохранился");
+            "✗ не сохранился — см. лог".into()
+        }
+    }
+}
+
+/// Ключ поиска (Tavily) из окна — в хранилище ОС; вернуть текст для окна.
+/// Ключ не пишется в лог. Перезапуск не нужен: поиск читает ключ сам.
+fn save_search_key(key: &str) -> String {
+    let key = key.trim();
+    if !jarvis_llm::secrets::looks_like_search_key(key) {
+        return "✗ не похоже на ключ Tavily (tvly-…) — не сохранён".into();
+    }
+    match jarvis_llm::secrets::save_search_key(key) {
+        Ok(()) => {
+            tracing::info!("ключ поиска сохранён из окна");
+            "✓ сохранён в Windows".into()
+        }
+        Err(e) => {
+            tracing::error!(error = %jarvis_core::error_chain(&e), "ключ поиска не сохранился");
             "✗ не сохранился — см. лог".into()
         }
     }

@@ -28,7 +28,7 @@ use jarvis_core::{Config, logging, root};
     name = "jarvis",
     version,
     about = "Джарвис — голосовой ассистент для ПК",
-    group(ArgGroup::new("mode").args(["check", "stop", "restart", "bench", "enroll", "voice_test", "enroll_from", "record", "say", "set_api_key", "forget_api_key", "ask", "sleep", "taste"]))
+    group(ArgGroup::new("mode").args(["check", "stop", "restart", "bench", "enroll", "voice_test", "enroll_from", "record", "say", "set_api_key", "forget_api_key", "set_search_key", "forget_search_key", "ask", "sleep", "taste"]))
 )]
 struct Cli {
     /// Проверить окружение, конфиг и модели, напечатать отчёт и выйти.
@@ -52,6 +52,15 @@ struct Cli {
     /// Удалить сохранённый ключ API.
     #[arg(long)]
     forget_api_key: bool,
+
+    /// Сохранить ключ поиска Tavily (tvly-…; ввод скрыт; ключ — в Диспетчере
+    /// учётных данных Windows). То же — в окне настроек.
+    #[arg(long)]
+    set_search_key: bool,
+
+    /// Удалить сохранённый ключ поиска.
+    #[arg(long)]
+    forget_search_key: bool,
 
     /// Спросить нейросеть текстом и услышать ответ (проверка без микрофона;
     /// нужен ключ API). Команды, которые она попросит, только называются.
@@ -154,6 +163,25 @@ fn main() -> ExitCode {
             }
             Ok(false) => {
                 println!("Ключ API не был сохранён.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Ошибка: {}", jarvis_core::error_chain(&e));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if cli.set_search_key {
+        return set_search_key();
+    }
+    if cli.forget_search_key {
+        return match jarvis_llm::secrets::forget_search_key() {
+            Ok(true) => {
+                println!("Ключ поиска удалён.");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("Ключ поиска не был сохранён.");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -273,6 +301,33 @@ fn warn_if_elevated() {
         ),
         Ok(false) => {}
         Err(e) => tracing::debug!(error = %e, "не удалось проверить права администратора"),
+    }
+}
+
+/// `jarvis --set-search-key`: ключ Tavily вводится скрыто — в хранилище ОС.
+fn set_search_key() -> ExitCode {
+    println!("Ключ поиска Tavily: app.tavily.com → API Keys (начинается с tvly-).");
+    println!("Вставьте его и нажмите Enter (ввод не отображается).");
+    let key = match rpassword::prompt_password("Ключ: ") {
+        Ok(key) => key.trim().to_owned(),
+        Err(e) => {
+            eprintln!("Не удалось прочитать ключ: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !jarvis_llm::secrets::looks_like_search_key(&key) {
+        eprintln!("Это не похоже на ключ Tavily (tvly-…, без пробелов). Ничего не сохранено.");
+        return ExitCode::FAILURE;
+    }
+    match jarvis_llm::secrets::save_search_key(&key) {
+        Ok(()) => {
+            println!("Ключ сохранён. Поиск работает, когда включены «Справки из интернета».");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Ошибка: {}", jarvis_core::error_chain(&e));
+            ExitCode::FAILURE
+        }
     }
 }
 

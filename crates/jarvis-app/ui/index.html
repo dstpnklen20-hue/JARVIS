@@ -247,7 +247,7 @@
   .field { width: 210px; }
   .field.num { width: 110px; }
   /* Ключ: поле с кнопкой рядом — уже, чтобы подпись не сжималась в столбик. */
-  #set-key { width: 130px; }
+  #set-key, #set-search-key { width: 130px; }
   input[type=range] { width: 150px; accent-color: var(--c); }
   .val { width: 38px; text-align: right; color: var(--muted); }
   .switch { position: relative; width: 40px; height: 22px; flex: none; }
@@ -678,8 +678,13 @@
           <span class="switch"><input type="checkbox" id="set-share-window"><i></i></span>
         </div>
         <div class="row">
-          <label>Справки из интернета<small>погода — Open-Meteo, курсы — ЦБ РФ; город из вопроса уходит в Open-Meteo</small></label>
+          <label>Справки из интернета<small>погода — Open-Meteo, курсы — ЦБ РФ, поиск — Tavily; запрос (город, тема) уходит этим сервисам</small></label>
           <span class="switch"><input type="checkbox" id="set-search"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Ключ поиска<small id="search-key-status"></small></label>
+          <input class="field" type="password" id="set-search-key" placeholder="tvly-…" autocomplete="off">
+          <button class="btn" id="save-search-key">Сохранить</button>
         </div>
         <div class="row">
           <label>Город для погоды<small>когда в вопросе город не назван; пусто — Джарвис спросит</small></label>
@@ -856,6 +861,7 @@ const jarvis = {
     if (data.note) $("save-note").textContent = data.note;
     // Ключ после сохранения не показывается — итог пишется рядом с полем.
     if (data.key_note) $("key-status").textContent = data.key_note;
+    if (data.search_key_note) $("search-key-status").textContent = data.search_key_note;
     if ("restart" in data) $("restart").hidden = !data.restart;
     if (data.tab) showTab(data.tab);
     if (data.editor) editorReply(data.editor);
@@ -1288,6 +1294,9 @@ function fillSettings(s) {
   $("set-share-window").checked = s.share_window;
   $("set-search").checked = s.search;
   $("set-city").value = s.city;
+  $("search-key-status").textContent = s.has_search_key
+    ? "Tavily, задан — хранится в Windows"
+    : "Tavily, не задан — новости и поиск без него не работают";
   $("set-server").value = s.server;
   $("set-openai-server").value = s.openai_server;
   $("set-price").value = s.price_factor;
@@ -1338,6 +1347,12 @@ $("restart").addEventListener("click", () => {
   $("save-note").textContent = "Перезапускаюсь…";
   send({ type: "restart" });
 });
+$("save-search-key").addEventListener("click", () => {
+  const key = $("set-search-key").value.trim();
+  if (!key) return;
+  send({ type: "search_key", key });
+  $("set-search-key").value = "";
+});
 $("save-key").addEventListener("click", () => {
   const key = $("set-key").value.trim();
   if (!key) return;
@@ -1383,6 +1398,7 @@ if (native) {
       show_window: true,
       autostart: true,
       has_key: false,
+      has_search_key: false,
       follow_up_secs: 12,
       emergency_stop: "Ctrl+Alt+F12",
       dry_run: false,
