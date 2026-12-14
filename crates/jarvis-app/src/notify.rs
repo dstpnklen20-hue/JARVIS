@@ -19,6 +19,8 @@ pub const LIMIT_TAG: &str = "jarvis-limit";
 pub const QUIET_TAG: &str = "jarvis-quiet";
 /// Микрофон присылает полную тишину (выключен на гарнитуре).
 pub const MIC_TAG: &str = "jarvis-mic";
+/// Записи заметки, когда сказать их нельзя (тихий режим, голоса нет).
+pub const NOTES_TAG: &str = "jarvis-notes";
 
 /// Показать уведомление (в своём потоке; ошибка — в лог).
 pub fn notify(icon: Option<PathBuf>, title: String, body: String, tag: &'static str, silent: bool) {

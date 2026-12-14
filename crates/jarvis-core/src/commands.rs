@@ -62,6 +62,13 @@ fn default_note_prefix() -> String {
     "- ".to_owned()
 }
 
+fn default_read_count() -> u32 {
+    3
+}
+
+/// Больше записей подряд вслух не читается (длинно и не запомнить).
+pub const MAX_READ_COUNT: u32 = 10;
+
 fn default_claude_permission_mode() -> String {
     "bypassPermissions".to_owned()
 }
@@ -179,6 +186,27 @@ pub enum ActionSpec {
         /// Заголовок заметки — по нему находится её текст на странице.
         title: String,
         /// Начало строки («- » — как пункт списка).
+        #[serde(default = "default_note_prefix")]
+        prefix: String,
+    },
+    /// Надиктовать текст в файл заметки (Markdown, например в Obsidian):
+    /// «Слушаю, сэр» → строка «- дата время — текст» дописывается в файл, без
+    /// окон и нажатий. Подвал «---/**Связи:**» в конце файла остаётся внизу.
+    /// Только отдельным действием.
+    DictateFile {
+        /// Полный путь к файлу `.md` или `.txt` (папка должна быть).
+        file: PathBuf,
+        /// Начало строки («- » — как пункт списка).
+        #[serde(default = "default_note_prefix")]
+        prefix: String,
+    },
+    /// Прочитать вслух последние записи файла заметки (строки, начинающиеся
+    /// с `prefix`), новые первыми.
+    ReadNote {
+        file: PathBuf,
+        /// Сколько записей (1–10); по умолчанию 3.
+        #[serde(default = "default_read_count")]
+        count: u32,
         #[serde(default = "default_note_prefix")]
         prefix: String,
     },
@@ -317,6 +345,13 @@ impl ActionSpec {
             ActionSpec::DictateNote { title, .. } => format!(
                 "выслушает и допишет строкой в заметку Google Keep «{title}» (откроет её в Firefox)"
             ),
+            ActionSpec::DictateFile { file, .. } => {
+                format!("выслушает и допишет строкой в файл «{}»", file_name(file))
+            }
+            ActionSpec::ReadNote { file, count, .. } => format!(
+                "прочитает вслух последние записи ({count}) из файла «{}»",
+                file_name(file)
+            ),
             ActionSpec::ClaudeTask {
                 working_dir,
                 timeout_min,
@@ -350,9 +385,24 @@ impl ActionSpec {
     }
 
     /// Только голосом: нейросеть такую команду не вызывает (задачу Клоду
-    /// диктует человек, а не модель).
+    /// диктует человек, а не модель; последние заметки нейросеть и так видит).
     pub fn voice_only(&self) -> bool {
-        matches!(self, ActionSpec::ClaudeTask { .. })
+        matches!(
+            self,
+            ActionSpec::ClaudeTask { .. } | ActionSpec::ReadNote { .. }
+        )
+    }
+
+    /// Файлы заметок, куда пишет диктовка, и начало их записей (последние
+    /// записи видит нейросеть).
+    pub fn note_files(&self) -> Vec<(&Path, &str)> {
+        match self {
+            ActionSpec::DictateFile { file, prefix } => vec![(file.as_path(), prefix.as_str())],
+            ActionSpec::Sequence { steps } => {
+                steps.iter().flat_map(ActionSpec::note_files).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Все строки действия, в которые можно подставлять слоты.
@@ -493,6 +543,17 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Файлы заметок всех команд (без повторов).
+    pub fn note_files(&self) -> Vec<(&Path, &str)> {
+        let mut out: Vec<(&Path, &str)> = Vec::new();
+        for pair in self.commands.iter().flat_map(|c| c.action.note_files()) {
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+        out
+    }
+
     /// Загружает все пакеты из `dir` (каждая подпапка с `command.toml`).
     pub fn load(dir: &Path) -> Self {
         Self::load_with(dir, None)
@@ -866,6 +927,39 @@ fn validate_slots(
     Ok(())
 }
 
+/// Имя файла для описаний («идеи.md»).
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Файл заметки: полный путь к `.md`/`.txt`. Есть ли папка — проверяется при
+/// записи и в самопроверке (диск Google может подключиться позже Джарвиса).
+fn validate_note_file(what: &str, file: &Path) -> Result<(), String> {
+    if !file.is_absolute() {
+        return Err(format!(
+            "{what}: file «{}» — нужен полный путь (G:\\…\\идеи.md)",
+            file.display()
+        ));
+    }
+    let ext = file
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != "md" && ext != "txt" {
+        return Err(format!("{what}: file — только .md или .txt"));
+    }
+    no_slots_in_path(&file.to_string_lossy())
+}
+
+fn validate_prefix(what: &str, prefix: &str) -> Result<(), String> {
+    if prefix.chars().any(char::is_control) || prefix.chars().count() > 10 {
+        return Err(format!("{what}: prefix — до 10 символов, без управляющих"));
+    }
+    Ok(())
+}
+
 fn validate_action(
     action: &ActionSpec,
     dir: &Path,
@@ -983,6 +1077,27 @@ fn validate_action(
                 return Err("dictate_note: prefix — до 10 символов, без управляющих".into());
             }
             Ok(())
+        }
+        ActionSpec::DictateFile { file, prefix } => {
+            if in_sequence {
+                return Err("dictate_file: только отдельным действием".into());
+            }
+            validate_note_file("dictate_file", file)?;
+            validate_prefix("dictate_file", prefix)
+        }
+        ActionSpec::ReadNote {
+            file,
+            count,
+            prefix,
+        } => {
+            validate_note_file("read_note", file)?;
+            if !(1..=MAX_READ_COUNT).contains(count) {
+                return Err(format!("read_note: count — от 1 до {MAX_READ_COUNT}"));
+            }
+            if prefix.trim().is_empty() {
+                return Err("read_note: prefix не может быть пустым — по нему видны записи".into());
+            }
+            validate_prefix("read_note", prefix)
         }
         ActionSpec::ClaudeTask {
             working_dir,
@@ -2107,6 +2222,67 @@ type = \"dictate_note\"
 title = \"Идеи\"",
         );
         fails(&r, "только отдельным действием");
+    }
+
+    #[test]
+    fn note_file_actions_need_full_md_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("идеи.md");
+        let action = format!("type = \"dictate_file\"\nfile = '{}'", file.display());
+        let r = one(dir.path(), r#""запиши идею""#, "", &action);
+        ok(&r);
+        let cmd = &r.commands[0];
+        assert_eq!(cmd.action.note_files(), vec![(file.as_path(), "- ")]);
+        assert!(!cmd.action.voice_only());
+        assert!(
+            cmd.action.summary().contains("идеи.md"),
+            "{}",
+            cmd.action.summary()
+        );
+        let r = one(
+            dir.path(),
+            r#""запиши идею""#,
+            "",
+            "type = \"dictate_file\"\nfile = 'идеи.md'",
+        );
+        fails(&r, "полный путь");
+        let r = one(
+            dir.path(),
+            r#""запиши идею""#,
+            "",
+            &format!(
+                "type = \"dictate_file\"\nfile = '{}'",
+                dir.path().join("x.exe").display()
+            ),
+        );
+        fails(&r, ".md или .txt");
+        let r = one(
+            dir.path(),
+            r#""запиши идею""#,
+            "",
+            &format!(
+                "type = \"sequence\"\n[[command.action.steps]]\ntype = \"dictate_file\"\nfile = '{}'",
+                file.display()
+            ),
+        );
+        fails(&r, "только отдельным действием");
+        let read = format!("type = \"read_note\"\nfile = '{}'", file.display());
+        let r = one(dir.path(), r#""прочитай идеи""#, "", &read);
+        ok(&r);
+        match &r.commands[0].action {
+            ActionSpec::ReadNote { count, prefix, .. } => {
+                assert_eq!((*count, prefix.as_str()), (3, "- "));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(r.commands[0].action.voice_only());
+        let r = one(
+            dir.path(),
+            r#""прочитай идеи""#,
+            "",
+            &format!("{read}\ncount = 11"),
+        );
+        fails(&r, "count");
     }
 
     fn claude_action(dir: &Path, extra: &str) -> String {

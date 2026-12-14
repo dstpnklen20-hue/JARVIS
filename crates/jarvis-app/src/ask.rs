@@ -114,7 +114,7 @@ pub fn run(
     )?;
     if let Some(memory) = &memory {
         println!("Фактов в долгой памяти: {}", memory.facts().len());
-        brain.set_memory(memory.prompt_block());
+        brain.set_memory(memory.prompt_block_with_notes(&registry.note_files()));
     }
     println!("Вопрос: {question}");
     print!("Ответ: ");

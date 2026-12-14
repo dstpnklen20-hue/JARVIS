@@ -322,10 +322,24 @@ fn check_commands(root: &Path, config: &Config) -> Item {
         .map(|e| format!("пропущено: {e}"))
         .collect();
     notes.extend(registry.warnings.iter().cloned());
+    // Файлы заметок («запиши идею»): папка должна быть (диск Google подключён).
+    let missing: Vec<String> = registry
+        .note_files()
+        .into_iter()
+        .filter(|(file, _)| !file.parent().is_some_and(Path::is_dir))
+        .map(|(file, _)| {
+            format!(
+                "заметка {}: папки нет (диск не подключён?) — записать идею не получится",
+                file.display()
+            )
+        })
+        .collect();
+    let notes_ok = missing.is_empty();
+    notes.extend(missing);
     let status = match (
         registry.commands.is_empty(),
         registry.errors.is_empty(),
-        registry.warnings.is_empty(),
+        registry.warnings.is_empty() && notes_ok,
     ) {
         (true, _, _) => Status::Fail,
         (false, false, _) | (false, true, false) => Status::Warn,

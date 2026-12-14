@@ -8,6 +8,8 @@
 //! Каждое действие можно прервать ([`CancelToken`]): аварийная остановка
 //! прерывает ожидания и цепочки, завершает скрипты.
 
+pub mod notes;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,8 +128,10 @@ pub enum Outcome {
     Play(Sound),
     /// `ask`: задать вопрос и ждать ответа — дальше решает ядро.
     Ask(Question),
-    /// `dictate_note`: выслушать текст и дописать в заметку — дальше ядро.
+    /// `dictate_note`, `dictate_file`: выслушать текст и дописать в заметку — дальше ядро.
     Dictate(NoteTarget),
+    /// `read_note`: сказать этот текст (говорит ядро — у него голос).
+    Speak(String),
     /// `claude_task`: выслушать задачу и отдать её Claude Code — дальше ядро.
     ClaudeTask(ClaudeTarget),
 }
@@ -142,14 +146,33 @@ pub struct ClaudeTarget {
     pub deny: Vec<String>,
 }
 
-/// Заметка Google Keep, куда дописывать надиктованное.
+/// Куда дописывать надиктованное.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteTarget {
-    pub url: String,
-    /// Заголовок — по нему находится текст заметки на странице.
-    pub title: String,
+    pub place: NotePlace,
     /// Начало строки («- »).
     pub prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotePlace {
+    /// Заметка Google Keep в Firefox (`title` — по нему находится её текст).
+    Keep { url: String, title: String },
+    /// Файл заметки — пишется напрямую, без окон.
+    File(PathBuf),
+}
+
+impl NoteTarget {
+    /// Название для журнала: заголовок Keep или имя файла.
+    pub fn name(&self) -> String {
+        match &self.place {
+            NotePlace::Keep { title, .. } => title.clone(),
+            NotePlace::File(file) => file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// Вопрос с вариантами ответа.
@@ -197,6 +220,33 @@ pub enum ActionError {
     Processes(String),
     #[error("не удалось закрыть окна: {0}")]
     Close(String),
+    #[error("не удалось прочитать заметку: {0}")]
+    Note(String),
+}
+
+/// Последние записи вслух (новые первыми, без дат).
+fn read_aloud(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return "Записей пока нет, сэр.".into();
+    }
+    let texts: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let text = notes::entry_text(e).trim_end_matches(['.', '!', '?', ' ']);
+            // С заглавной — каждая запись звучит отдельным предложением.
+            let mut chars = text.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let head = if texts.len() == 1 {
+        "Последняя запись"
+    } else {
+        "Последние записи"
+    };
+    format!("{head}: {}.", texts.join(". "))
 }
 
 fn tail(output: &str) -> String {
@@ -388,6 +438,8 @@ pub fn execute(action: &ActionSpec, ctx: &Context<'_>) -> Result<Outcome, Action
                     Outcome::Ask(question) => return Ok(Outcome::Ask(question)),
                     // В цепочке диктовки и задачи Клоду не бывает (проверено в манифесте).
                     Outcome::Dictate(target) => return Ok(Outcome::Dictate(target)),
+                    // Чтение заметки — только отдельным действием (сказать после цепочки).
+                    Outcome::Speak(text) => return Ok(Outcome::Speak(text)),
                     Outcome::ClaudeTask(target) => return Ok(Outcome::ClaudeTask(target)),
                     Outcome::Done => {}
                 }
@@ -416,10 +468,25 @@ pub fn execute(action: &ActionSpec, ctx: &Context<'_>) -> Result<Outcome, Action
             }
         }
         ActionSpec::DictateNote { url, title, prefix } => Ok(Outcome::Dictate(NoteTarget {
-            url: url.trim().to_owned(),
-            title: title.trim().to_owned(),
+            place: NotePlace::Keep {
+                url: url.trim().to_owned(),
+                title: title.trim().to_owned(),
+            },
             prefix: prefix.clone(),
         })),
+        ActionSpec::DictateFile { file, prefix } => Ok(Outcome::Dictate(NoteTarget {
+            place: NotePlace::File(file.clone()),
+            prefix: prefix.clone(),
+        })),
+        ActionSpec::ReadNote {
+            file,
+            count,
+            prefix,
+        } => {
+            let entries = notes::last_entries(file, prefix, *count as usize)
+                .map_err(|e| ActionError::Note(format!("{}: {e}", file.display())))?;
+            Ok(Outcome::Speak(read_aloud(&entries)))
+        }
         ActionSpec::ClaudeTask {
             working_dir,
             timeout_min,
@@ -1042,12 +1109,53 @@ mod tests {
         assert_eq!(
             run(&action, &fake),
             Ok(Outcome::Dictate(NoteTarget {
-                url: "https://keep.google.com/#NOTE/abc".into(),
-                title: "Идеи".into(),
+                place: NotePlace::Keep {
+                    url: "https://keep.google.com/#NOTE/abc".into(),
+                    title: "Идеи".into(),
+                },
                 prefix: "- ".into(),
             }))
         );
         // Ничего системного действие само не делает — открывает и пишет ядро.
+        assert!(calls(&fake).is_empty());
+    }
+
+    #[test]
+    fn note_file_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("идеи.md");
+        let fake = Fake::default();
+        let dictate = ActionSpec::DictateFile {
+            file: file.clone(),
+            prefix: "- ".into(),
+        };
+        assert_eq!(
+            run(&dictate, &fake),
+            Ok(Outcome::Dictate(NoteTarget {
+                place: NotePlace::File(file.clone()),
+                prefix: "- ".into(),
+            }))
+        );
+        let read = ActionSpec::ReadNote {
+            file: file.clone(),
+            count: 2,
+            prefix: "- ".into(),
+        };
+        assert!(matches!(run(&read, &fake), Err(ActionError::Note(_))));
+        std::fs::write(&file, "# Идеи\n").unwrap();
+        assert_eq!(
+            run(&read, &fake),
+            Ok(Outcome::Speak("Записей пока нет, сэр.".into()))
+        );
+        std::fs::write(
+            &file,
+            "- 01.12.2026 10:00 — первая\n- 02.12.2026 11:00 — вторая!\n- 03.12.2026 12:00 — третья\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run(&read, &fake),
+            Ok(Outcome::Speak("Последние записи: Третья. Вторая.".into()))
+        );
         assert!(calls(&fake).is_empty());
     }
 

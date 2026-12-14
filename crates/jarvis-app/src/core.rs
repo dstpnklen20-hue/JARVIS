@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use jarvis_actions::{
-    ActionError, CancelToken, ClaudeTarget, NoteTarget, Outcome, Question, Sound, System,
+    ActionError, CancelToken, ClaudeTarget, NotePlace, NoteTarget, Outcome, Question, Sound, System,
 };
 use jarvis_app::answer::{SpeechQueue, thinking_cue_due};
 use jarvis_app::brain::{
@@ -660,7 +660,7 @@ impl Core {
             })
             .flatten();
         if let (Some(brain), Some(memory)) = (&brain, &memory) {
-            brain.set_memory(memory.prompt_block());
+            brain.set_memory(memory.prompt_block_with_notes(&p.registry.note_files()));
         }
         let nlu = &p.config.nlu;
         Ok(Self {
@@ -1634,6 +1634,19 @@ impl Core {
                         self.play_sound(&sound);
                         None
                     }
+                    Outcome::Speak(text) => {
+                        // Голоса нет или тихий режим — текст уведомлением.
+                        if !self.speak(text.clone(), Purpose::Notice) {
+                            notify::notify(
+                                self.toast_icon.clone(),
+                                "Заметки".into(),
+                                text,
+                                notify::NOTES_TAG,
+                                true,
+                            );
+                        }
+                        None
+                    }
                     Outcome::Done => match reply_choice {
                         ReplyChoice::Reply(r) => Some(r),
                         ReplyChoice::Silent => None,
@@ -1658,8 +1671,26 @@ impl Core {
     /// «Слушаю, сэр» — позже, в `tick_dictation`. Пока ждём — состояние
     /// «выполняется»: команды не принимаются, «стоп» — да.
     fn start_dictation(&mut self, target: NoteTarget) {
-        tracing::info!(note = %target.title, "диктовка в заметку — открываю заметку");
-        let (url, title) = (target.url.clone(), target.title.clone());
+        let (url, title) = match &target.place {
+            NotePlace::Keep { url, title } => (url.clone(), title.clone()),
+            NotePlace::File(file) => {
+                // Файл открывать не нужно: сразу «Слушаю, сэр» (как у задачи Клоду).
+                tracing::info!(note = %file.display(), "диктовка в файл заметки — слушаю");
+                let now = Instant::now();
+                self.dictation = Some(Dictation {
+                    target: DictationTarget::Note(target),
+                    started: now,
+                    listen_at: Some(now + NOTE_SETTLE),
+                    listening: None,
+                    ignore_upto: None,
+                    parts: Vec::new(),
+                    heard_at: None,
+                    commit_at: None,
+                });
+                return;
+            }
+        };
+        tracing::info!(note = %title, "диктовка в заметку — открываю заметку");
         let events = self.events.clone();
         let opened = std::thread::Builder::new()
             .name("jarvis-note-open".into())
@@ -1793,15 +1824,18 @@ impl Core {
             jarvis_core::journal::note_stamp(),
             text.trim()
         );
-        tracing::info!(note = %target.title, chars = line.chars().count(), "диктовка — записываю в заметку");
+        tracing::info!(note = %target.name(), chars = line.chars().count(), "диктовка — записываю в заметку");
         self.apply(Event::Question);
         let events = self.events.clone();
-        let NoteTarget { url, title, .. } = target;
         let spawned = std::thread::Builder::new()
             .name("jarvis-note".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| {
-                    jarvis_platform::keep_append_line(&url, &title, &line)
+                let result = std::panic::catch_unwind(|| match &target.place {
+                    NotePlace::Keep { url, title } => {
+                        jarvis_platform::keep_append_line(url, title, &line)
+                    }
+                    NotePlace::File(file) => jarvis_actions::notes::append_entry(file, &line)
+                        .map_err(|e| format!("{}: {e}", file.display())),
                 })
                 .unwrap_or_else(|_| Err("запись завершилась паникой".into()));
                 let _ = events.send(CoreMsg::NoteDone(result));
@@ -1817,6 +1851,8 @@ impl Core {
         match result {
             Ok(()) => {
                 tracing::info!("записал в заметку");
+                // Нейросеть видит последние записи — обновить.
+                self.send_memory_block();
                 if !self.speak("Записал, сэр.".into(), Purpose::Notice) {
                     self.play(Reply::Done);
                 }
@@ -3088,7 +3124,7 @@ impl Core {
 
     fn send_memory_block(&self) {
         if let (Some(brain), Some(memory)) = (&self.brain, &self.memory) {
-            brain.set_memory(memory.prompt_block());
+            brain.set_memory(memory.prompt_block_with_notes(&self.registry.note_files()));
         }
     }
 
@@ -3625,6 +3661,8 @@ impl Core {
             brain.set_commands(tool_commands(&registry));
         }
         self.registry = registry;
+        // Файлы заметок могли смениться — нейросеть видит записи новых.
+        self.send_memory_block();
         true
     }
 
