@@ -186,6 +186,8 @@ pub struct VoiceSetup {
     pub name: String,
     pub model: VoiceModel,
     pub params: SynthParams,
+    /// Ударения и «ё» по словарю: ваши слова (`voice.stress_words`); `None` — выключено.
+    pub stress: Option<Vec<String>>,
 }
 
 /// Зачем синтезируется фраза — от этого зависит, нужна ли она ещё, когда
@@ -620,6 +622,7 @@ impl Core {
                 voice.name,
                 voice.model,
                 voice.params,
+                voice.stress,
                 Box::new(move |event| {
                     let _ = speech_events.send(CoreMsg::Speech(event));
                 }),

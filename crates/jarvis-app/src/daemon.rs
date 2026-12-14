@@ -443,6 +443,10 @@ fn voice_setup(root: &Path, config: &Config) -> Option<VoiceSetup> {
             name: name.to_owned(),
             model,
             params: jarvis_audio::tts::SynthParams::from_config(&config.voice),
+            stress: config
+                .voice
+                .stress
+                .then(|| config.voice.stress_words.clone()),
         }),
         Err(e) => {
             tracing::warn!(

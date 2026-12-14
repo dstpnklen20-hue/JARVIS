@@ -69,10 +69,14 @@ impl Speech {
         voice_name: String,
         voice: VoiceModel,
         params: SynthParams,
+        stress: Option<Vec<String>>,
         events: SpeechSink,
     ) -> std::io::Result<Self> {
         let loader: Loader = Box::new(move || {
-            PiperTts::new(&voice, params).map(|t| Box::new(t) as Box<dyn TextToSpeech>)
+            let accents = stress
+                .as_deref()
+                .and_then(jarvis_audio::stress::load_or_log);
+            PiperTts::new(&voice, params, accents).map(|t| Box::new(t) as Box<dyn TextToSpeech>)
         });
         Self::spawn_with(voice_name, loader, IDLE_UNLOAD, events)
     }

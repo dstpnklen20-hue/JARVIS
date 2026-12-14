@@ -3,6 +3,12 @@
 
 use std::fmt;
 
+/// Текст → звуки встроенным espeak-ng (для ударений в синтезе речи).
+pub mod espeak;
+// Сборка espeak-ng лежит в статических библиотеках sherpa-onnx: крейт нужен,
+// чтобы они попали в сборку вместе с этим.
+use sherpa_onnx as _;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

@@ -161,6 +161,25 @@ pub struct Voice {
     /// звучат фразами звукового пакета (`ask`, `not_understood`), подробности —
     /// в окне.
     pub spoken_details: bool,
+    /// Поправлять ударения и «ё» в синтезе по словарю (RUAccent).
+    pub stress: bool,
+    /// Ваши ударения: слово с «+» перед ударной гласной («з+амок»).
+    pub stress_words: Vec<String>,
+}
+
+/// «з+амок» → («замок», 0): слово строчными и номер ударной гласной (с нуля).
+/// `None` — не слово из русских букв с одним «+» прямо перед гласной.
+pub fn parse_stress_word(marked: &str) -> Option<(String, usize)> {
+    const VOWELS: &[char] = &['а', 'е', 'ё', 'и', 'о', 'у', 'ы', 'э', 'ю', 'я'];
+    let marked = marked.trim().to_lowercase();
+    let (before, after) = marked.split_once('+')?;
+    let first = after.chars().next()?;
+    let word = format!("{before}{after}");
+    let russian = |c: char| matches!(c, 'а'..='я' | 'ё');
+    if after.contains('+') || !VOWELS.contains(&first) || !word.chars().all(russian) {
+        return None;
+    }
+    Some((word, before.chars().filter(|c| VOWELS.contains(c)).count()))
 }
 
 impl Voice {
@@ -568,6 +587,13 @@ impl Config {
             "voice.tts_speed",
             out_of_range(self.voice.tts_speed, &TTS_SPEED_RANGE),
         );
+        for word in &self.voice.stress_words {
+            check(
+                parse_stress_word(word).is_some(),
+                "voice.stress_words",
+                format!("«{word}» — русское слово с «+» перед ударной гласной: \"з+амок\""),
+            );
+        }
         for (value, key) in [
             (self.voice.tts_noise, "voice.tts_noise"),
             (self.voice.tts_noise_w, "voice.tts_noise_w"),
@@ -970,6 +996,11 @@ mod tests {
     #[test]
     fn synthesis_noise_is_checked() {
         let config = load(Some("[voice]\ntts_noise = 0.2\ntts_noise_w = 0.2\n")).unwrap();
+        assert!(
+            config.voice.stress,
+            "ударения по словарю включены по умолчанию"
+        );
+        assert!(config.voice.stress_words.is_empty());
         assert_eq!(
             (config.voice.tts_noise, config.voice.tts_noise_w),
             (0.2, 0.2)

@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# Только ради статической сборки espeak-ng внутри него (см. src/espeak.rs).
+sherpa-onnx.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Дескриптор главного окна для страницы WebView2 (wry).
@@ -53,8 +55,8 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Единственный крейт, где разрешён unsafe: только вызовы WinAPI,
-# минимальными блоками, каждый с комментарием `// SAFETY:`.
+# Единственный крейт, где разрешён unsafe: только вызовы WinAPI и встроенного
+# в sherpa-onnx espeak-ng (src/espeak.rs), минимальными блоками, каждый с `// SAFETY:`.
 [lints.rust]
 unsafe_code = "allow"
 unsafe_op_in_unsafe_fn = "deny"

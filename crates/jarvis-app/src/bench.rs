@@ -252,7 +252,11 @@ pub fn bench_tts(root: &Path, config: &Config) -> anyhow::Result<()> {
     };
     let model = jarvis_audio::models::tts_voice(root, config, name)?;
     let started = Instant::now();
-    let tts = PiperTts::new(&model, SynthParams::from_config(&config.voice))?;
+    let tts = PiperTts::new(
+        &model,
+        SynthParams::from_config(&config.voice),
+        jarvis_audio::stress::from_config(&config.voice),
+    )?;
     println!(
         "Синтез речи, голос {name}: загрузка и прогрев {} мс",
         started.elapsed().as_millis()

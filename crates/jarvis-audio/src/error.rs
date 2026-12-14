@@ -37,6 +37,10 @@ pub enum AudioError {
         path: PathBuf,
         source: toml::de::Error,
     },
+    #[error("не удалось перевести текст в звуки")]
+    Phonemes(#[source] jarvis_platform::espeak::EspeakError),
+    #[error("не удалось подготовить голос")]
+    VoiceFiles(#[source] std::io::Error),
     #[error("образец голоса {}: {reason}", path.display())]
     Voiceprint { path: PathBuf, reason: String },
 }

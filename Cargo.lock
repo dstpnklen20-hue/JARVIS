@@ -1863,6 +1863,7 @@ name = "jarvis-audio"
 version = "0.4.0"
 dependencies = [
  "cpal",
+ "flate2",
  "jarvis-core",
  "jarvis-platform",
  "ringbuf",
@@ -1916,6 +1917,7 @@ name = "jarvis-platform"
 version = "0.4.0"
 dependencies = [
  "raw-window-handle",
+ "sherpa-onnx",
  "thiserror 2.0.21",
  "windows",
  "windows-sys 0.61.2",

@@ -39,7 +39,11 @@ pub fn run(
     })?;
 
     let started = Instant::now();
-    let tts = PiperTts::new(&model, SynthParams::from_config(&config.voice))?;
+    let tts = PiperTts::new(
+        &model,
+        SynthParams::from_config(&config.voice),
+        jarvis_audio::stress::from_config(&config.voice),
+    )?;
     let load = started.elapsed();
     let started = Instant::now();
     let clip = tts.synthesize(text)?.trimmed();

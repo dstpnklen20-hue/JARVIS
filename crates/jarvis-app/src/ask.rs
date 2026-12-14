@@ -63,7 +63,14 @@ pub fn run(
         .voice
         .tts_voice()
         .and_then(|name| jarvis_audio::models::tts_voice(root, config, name).ok())
-        .and_then(|model| PiperTts::new(&model, SynthParams::from_config(&config.voice)).ok());
+        .and_then(|model| {
+            PiperTts::new(
+                &model,
+                SynthParams::from_config(&config.voice),
+                jarvis_audio::stress::from_config(&config.voice),
+            )
+            .ok()
+        });
     let pack = VoicePack::load(&resolve(root, &config.paths.sounds).join(&config.voice.pack))
         .context("звуковой пакет не загружен")?;
     let mut player = Player::new(&pack, config.voice.volume).context("вывод звука не открылся")?;

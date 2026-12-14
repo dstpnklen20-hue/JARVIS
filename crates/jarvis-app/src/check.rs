@@ -281,6 +281,7 @@ fn check_tts(root: &Path, config: &Config) -> Item {
     let result = jarvis_audio::tts::PiperTts::new(
         &model,
         jarvis_audio::tts::SynthParams::from_config(&config.voice),
+        jarvis_audio::stress::from_config(&config.voice),
     )
     .and_then(|tts| {
         use jarvis_audio::tts::TextToSpeech as _;

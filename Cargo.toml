@@ -43,6 +43,8 @@ serde_json = "1.0.150"
 sha2 = "0.11.0"
 # Статическая сборка; архив библиотеки — см. .cargo/config.toml.
 sherpa-onnx = "1.13.8"
+# Вшитые словари ударений сжаты gzip (src/stress в jarvis-audio).
+flate2 = "1.1.10"
 strsim = "0.11.1"
 thiserror = "2.0.21"
 tray-icon = "0.26.1"

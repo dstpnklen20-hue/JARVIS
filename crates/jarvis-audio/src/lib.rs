@@ -17,6 +17,7 @@ pub mod player;
 pub mod resample;
 pub mod silence;
 pub mod speaker;
+pub mod stress;
 pub mod stt;
 pub mod tts;
 pub mod vad;

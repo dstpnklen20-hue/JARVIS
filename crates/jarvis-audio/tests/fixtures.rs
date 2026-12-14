@@ -113,7 +113,7 @@ fn tts_voice_evaluation() {
     for voice_dir in voices {
         let voice = VoiceModel::from_dir(&voice_dir).unwrap();
         let started = std::time::Instant::now();
-        let tts = PiperTts::new(&voice, SynthParams::default()).unwrap();
+        let tts = PiperTts::new(&voice, SynthParams::default(), None).unwrap();
         let load = started.elapsed();
         let (mut words, mut correct, mut audio, mut synth) = (0usize, 0usize, 0f32, 0f32);
         for phrase in phrases {
@@ -146,7 +146,7 @@ fn default_voice_is_intelligible() {
     use jarvis_audio::tts::{PiperTts, SynthParams, TextToSpeech};
     let (config, models) = setup();
     let voice = jarvis_audio::models::tts_voice(&root(), config, "dmitri").expect(NEEDS_MODELS);
-    let tts = PiperTts::new(&voice, SynthParams::default()).unwrap();
+    let tts = PiperTts::new(&voice, SynthParams::default(), None).unwrap();
     let recognizer = create_recognizer(&models.asr, Endpointing::default()).unwrap();
     for (phrase, expected) in [
         (
@@ -360,4 +360,148 @@ fn wake_word_fires_after_long_background() {
         }
     }
     assert!(missed.is_empty(), "не сработало: {missed:?}");
+}
+
+/// Сколько слов получает другое ударение на фразах из JARVIS_TTS_CORPUS и какие
+/// (в файл JARVIS_STRESS_REPORT). Синтеза нет — только перевод в звуки.
+#[test]
+#[ignore = "нужны модели и JARVIS_TTS_CORPUS"]
+fn stress_changes_report() {
+    use jarvis_audio::tts::{PiperTts, SynthParams};
+    let (Some(corpus), Some(report)) = (
+        std::env::var_os("JARVIS_TTS_CORPUS"),
+        std::env::var_os("JARVIS_STRESS_REPORT"),
+    ) else {
+        return;
+    };
+    let voice = jarvis_audio::models::tts_voice(&root(), &setup().0, "dmitri").expect(NEEDS_MODELS);
+    let accents = jarvis_audio::stress::Accents::load(&[]).unwrap();
+    let lookup = jarvis_audio::stress::Accents::load(&[]).unwrap();
+    let tts = PiperTts::new(
+        &voice,
+        SynthParams::default(),
+        Some(std::sync::Arc::new(accents)),
+    )
+    .unwrap();
+    let mut missed = Vec::new();
+    let text = std::fs::read_to_string(corpus).unwrap();
+    let (mut phrases, mut words, mut changed_phrases) = (0, 0, 0);
+    let mut lines = Vec::new();
+    let started = std::time::Instant::now();
+    for phrase in text.lines().filter(|l| !l.trim().is_empty()) {
+        phrases += 1;
+        let changes = tts.stress_changes(phrase).unwrap();
+        for w in phrase
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+        {
+            let lower = w.to_lowercase();
+            if lookup.stress_of(&lower).is_some()
+                && !changes.iter().any(|c| c.word.to_lowercase() == lower)
+            {
+                missed.push(format!("{lower}: {phrase}"));
+            }
+        }
+        if !changes.is_empty() {
+            changed_phrases += 1;
+            words += changes.len();
+            let list: Vec<String> = changes
+                .iter()
+                .map(|c| format!("{} {}→{}", c.word, c.before, c.after))
+                .collect();
+            lines.push(format!("{phrase}\n    {}", list.join("; ")));
+        }
+    }
+    let summary = format!(
+        "фраз {phrases}, с поправками {changed_phrases}, слов поправлено {words}, {:.1} мс на фразу",
+        started.elapsed().as_secs_f64() * 1000.0 / phrases.max(1) as f64
+    );
+    eprintln!("{summary}");
+    std::fs::write(
+        report,
+        format!(
+            "{summary}\n\n{}\n\nв словаре, но не поправлено ({}):\n{}\n",
+            lines.join("\n"),
+            missed.len(),
+            missed.join("\n")
+        ),
+    )
+    .unwrap();
+}
+
+/// Страница прослушивания «как было / как стало» (ударения и «ё») вашим голосом
+/// с вашими настройками: фразы — из JARVIS_STRESS_PHRASES (фраза в строке),
+/// голос — JARVIS_STRESS_VOICE (по умолчанию `voice.tts` конфига), папка —
+/// JARVIS_STRESS_PAGE. Фразы без поправок пропускаются.
+#[test]
+#[ignore = "страница прослушивания: JARVIS_STRESS_PHRASES и JARVIS_STRESS_PAGE"]
+fn stress_listening_page() {
+    use jarvis_audio::tts::{PiperTts, SynthParams, TextToSpeech};
+    let (Some(phrases), Some(page)) = (
+        std::env::var_os("JARVIS_STRESS_PHRASES"),
+        std::env::var_os("JARVIS_STRESS_PAGE"),
+    ) else {
+        return;
+    };
+    let page = PathBuf::from(page);
+    std::fs::create_dir_all(&page).unwrap();
+    let config = &setup().0;
+    let name = std::env::var("JARVIS_STRESS_VOICE")
+        .unwrap_or_else(|_| config.voice.tts_voice().unwrap_or("dmitri").to_owned());
+    let voice = jarvis_audio::models::tts_voice(&root(), config, &name).expect(NEEDS_MODELS);
+    let params = SynthParams::from_config(&config.voice);
+    let old = PiperTts::new(&voice, params, None).unwrap();
+    let accents = jarvis_audio::stress::Accents::load(&config.voice.stress_words).unwrap();
+    let new = PiperTts::new(&voice, params, Some(std::sync::Arc::new(accents))).unwrap();
+    let mut rows = String::new();
+    let mut n = 0;
+    for phrase in std::fs::read_to_string(phrases).unwrap().lines() {
+        let phrase = phrase.trim();
+        if phrase.is_empty() {
+            continue;
+        }
+        let changes = new.stress_changes(phrase).unwrap();
+        let yo = jarvis_audio::stress::Accents::load(&[])
+            .unwrap()
+            .restore_yo(phrase);
+        let yo_changed = yo != phrase;
+        if changes.is_empty() && !yo_changed && !phrase.contains(jarvis_audio::stress::ACUTE) {
+            eprintln!("без поправок: {phrase}");
+            continue;
+        }
+        n += 1;
+        for (tts, tag) in [(&old, "old"), (&new, "new")] {
+            let clip = tts.synthesize(phrase).unwrap();
+            jarvis_audio::wav::write(&page.join(format!("{n:02}_{tag}.wav")), &clip).unwrap();
+        }
+        let mut what: Vec<String> = changes
+            .iter()
+            .map(|c| format!("ударение: {} ({} → {})", c.word, c.before, c.after))
+            .collect();
+        if yo_changed {
+            what.push(format!("ё: {yo}"));
+        }
+        rows.push_str(&format!(
+            "<tr><td>{n}</td><td>{}<br><small>{}</small></td>\
+             <td><audio controls preload=none src=\"{n:02}_old.wav\"></audio></td>\
+             <td><audio controls preload=none src=\"{n:02}_new.wav\"></audio></td></tr>\n",
+            html(phrase),
+            html(&what.join("; "))
+        ));
+    }
+    let doc = format!(
+        "<!doctype html><meta charset=utf-8><title>Ударения: было / стало</title>\
+         <style>body{{font:16px system-ui;margin:2em}}td{{padding:.5em;border-bottom:1px solid #ddd;vertical-align:top}}small{{color:#666}}</style>\
+         <h1>Ударения и «ё»: было / стало</h1><p>Голос {name}. Слева — как сейчас, справа — с поправками. \
+         Синтез немного случаен, поэтому и одинаковые места звучат чуть по-разному.</p>\
+         <table><tr><th>№</th><th>Фраза</th><th>Было</th><th>Стало</th></tr>\n{rows}</table>"
+    );
+    std::fs::write(page.join("index.html"), doc).unwrap();
+    eprintln!("фраз на странице: {n}");
+}
+
+fn html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
