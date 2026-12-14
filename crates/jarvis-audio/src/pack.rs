@@ -7,7 +7,14 @@
 //! ok = ["ok_1.wav"]
 //! ```
 //!
-//! На каждый ответ можно положить несколько вариантов — Джарвис чередует их.
+//! На каждый ответ можно положить несколько вариантов — Джарвис чередует их
+//! (не повторяя последние). Редкие варианты (с шуткой) — в `[rare]`: звучат
+//! примерно раз из шести ([`jarvis_core::variety::RARE_ONE_IN`]).
+//!
+//! ```toml
+//! [rare]
+//! ok = ["ok_rare_1.wav"]
+//! ```
 //!
 //! Необязательные приветствия при запуске — по времени суток:
 //!
@@ -35,6 +42,8 @@ pub const PACK_FILE: &str = "pack.toml";
 struct PackFile {
     name: String,
     replies: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    rare: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     greetings: BTreeMap<String, Vec<String>>,
 }
@@ -76,6 +85,7 @@ pub struct VoicePack {
     pub name: String,
     pub dir: PathBuf,
     clips: HashMap<Reply, Vec<Clip>>,
+    rare: HashMap<Reply, Vec<Clip>>,
     greetings: HashMap<DayPart, Vec<Clip>>,
 }
 
@@ -95,27 +105,34 @@ impl VoicePack {
             reason,
         };
 
-        let mut clips = HashMap::new();
-        for (key, files) in file.replies {
-            let reply = Reply::ALL
-                .into_iter()
-                .find(|r| r.key() == key)
-                .ok_or_else(|| {
-                    let known: Vec<_> = Reply::ALL.iter().map(|r| r.key()).collect();
-                    bad(format!(
-                        "неизвестный ответ `{key}`; допустимые: {}",
-                        known.join(", ")
-                    ))
-                })?;
-            if files.is_empty() {
-                return Err(bad(format!("у ответа `{key}` нет ни одного файла")));
+        let load_replies = |table: BTreeMap<String, Vec<String>>, section: &str| {
+            let mut out = HashMap::new();
+            for (key, files) in table {
+                let reply = Reply::ALL
+                    .into_iter()
+                    .find(|r| r.key() == key)
+                    .ok_or_else(|| {
+                        let known: Vec<_> = Reply::ALL.iter().map(|r| r.key()).collect();
+                        bad(format!(
+                            "неизвестный ответ `{key}` в [{section}]; допустимые: {}",
+                            known.join(", ")
+                        ))
+                    })?;
+                if files.is_empty() {
+                    return Err(bad(format!(
+                        "у ответа `{key}` в [{section}] нет ни одного файла"
+                    )));
+                }
+                let loaded = files
+                    .iter()
+                    .map(|f| wav::read(&dir.join(f)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.insert(reply, loaded);
             }
-            let loaded = files
-                .iter()
-                .map(|f| wav::read(&dir.join(f)))
-                .collect::<Result<Vec<_>, _>>()?;
-            clips.insert(reply, loaded);
-        }
+            Ok(out)
+        };
+        let clips = load_replies(file.replies, "replies")?;
+        let rare = load_replies(file.rare, "rare")?;
         if !clips.contains_key(&Reply::Wake) {
             return Err(bad(format!(
                 "нет обязательного ответа `{}`",
@@ -142,12 +159,18 @@ impl VoicePack {
             name: file.name,
             dir: dir.to_path_buf(),
             clips,
+            rare,
             greetings,
         })
     }
 
     pub fn variants(&self, reply: Reply) -> &[Clip] {
         self.clips.get(&reply).map_or(&[], Vec::as_slice)
+    }
+
+    /// Редкие варианты ответа (`[rare]`).
+    pub fn rare_variants(&self, reply: Reply) -> &[Clip] {
+        self.rare.get(&reply).map_or(&[], Vec::as_slice)
     }
 
     /// Приветствия для части суток; ночью без своих — вечерние.
@@ -180,6 +203,24 @@ mod tests {
         std::fs::write(dir.path().join(PACK_FILE), toml).unwrap();
         let result = VoicePack::load(dir.path());
         (dir, result)
+    }
+
+    #[test]
+    fn rare_section_is_separate_and_checked() {
+        let (_dir, pack) = load_pack(
+            "name = \"Тест\"\n[replies]\nwake = [\"a.wav\"]\nok = [\"a.wav\"]\n[rare]\nok = [\"b.wav\"]\n",
+            &["a.wav", "b.wav"],
+        );
+        let pack = pack.unwrap();
+        assert_eq!(pack.variants(Reply::Done).len(), 1);
+        assert_eq!(pack.rare_variants(Reply::Done).len(), 1);
+        assert!(pack.rare_variants(Reply::Wake).is_empty());
+        let (_dir, pack) = load_pack(
+            "name = \"Тест\"\n[replies]\nwake = [\"a.wav\"]\n[rare]\nшутка = [\"a.wav\"]\n",
+            &["a.wav"],
+        );
+        let err = format!("{:?}", pack.unwrap_err());
+        assert!(err.contains("[rare]"), "{err}");
     }
 
     #[test]

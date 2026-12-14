@@ -78,6 +78,11 @@ def write_pack(data: dict) -> None:
     replies = data.get("replies", {})
     # Порядок строк — как был в файле (dict помнит порядок чтения).
     lines += [f"{k} = [{files(v)}]" for k, v in replies.items() if v]
+    # Редкие варианты (с шуткой) редактор не показывает, но и не теряет.
+    rare = data.get("rare", {})
+    if any(rare.values()):
+        lines += ["", "[rare]"]
+        lines += [f"{k} = [{files(v)}]" for k, v in rare.items() if v]
     greetings = data.get("greetings", {})
     if greetings:
         lines += ["", "[greetings]"]

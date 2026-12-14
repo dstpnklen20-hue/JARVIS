@@ -14,6 +14,7 @@ pub mod permissions;
 pub mod root;
 pub mod slots;
 pub mod state;
+pub mod variety;
 
 pub use config::Config;
 

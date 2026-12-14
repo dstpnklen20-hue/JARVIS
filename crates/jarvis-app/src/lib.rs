@@ -8,6 +8,7 @@ pub mod lookup;
 pub mod memory;
 pub mod mic_watch;
 pub mod notify;
+pub mod phrasing;
 pub mod resolver;
 pub mod selfcheck;
 pub mod simulate;

@@ -33,10 +33,12 @@ pub struct Player {
     output: Output,
     /// Клипы пакета в исходной частоте — для пересчёта, если новое
     /// устройство вывода работает на другой частоте.
+    /// Сначала обычные варианты, за ними редкие.
     sources: HashMap<Reply, Vec<crate::wav::Clip>>,
     clips: ReplyClips,
-    last: HashMap<Reply, usize>,
-    rng: u64,
+    /// Сколько у ответа обычных вариантов (остальные — редкие).
+    common: HashMap<Reply, usize>,
+    picker: jarvis_core::variety::Picker<Reply>,
     gain: f32,
     /// Последние произвольные клипы. Поток вывода отпускает клип, когда
     /// он доиграл или его сменил следующий; пока клип есть и здесь, его
@@ -66,6 +68,10 @@ const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 impl Player {
     /// Открывает устройство вывода по умолчанию и готовит клипы пакета.
     pub fn new(pack: &VoicePack, volume: f32) -> Result<Self, AudioError> {
+        let common: HashMap<Reply, usize> = Reply::ALL
+            .into_iter()
+            .map(|reply| (reply, pack.variants(reply).len()))
+            .collect();
         let sources: HashMap<_, _> = Reply::ALL
             .into_iter()
             .map(|reply| {
@@ -73,6 +79,7 @@ impl Player {
                     reply,
                     pack.variants(reply)
                         .iter()
+                        .chain(pack.rare_variants(reply))
                         .map(|c| c.trimmed())
                         .collect::<Vec<_>>(),
                 )
@@ -86,8 +93,8 @@ impl Player {
             output,
             sources,
             clips,
-            last: HashMap::new(),
-            rng: seed(),
+            common,
+            picker: jarvis_core::variety::Picker::new(seed()),
             gain: volume,
             adhoc: VecDeque::new(),
             last_reopen: None,
@@ -136,9 +143,16 @@ impl Player {
     pub fn play(&mut self, reply: Reply) -> Option<Duration> {
         self.maintain();
         let variants = self.clips.get(&reply)?;
-        self.rng = xorshift(self.rng);
-        let index = pick(variants.len(), self.last.get(&reply).copied(), self.rng);
-        self.last.insert(reply, index);
+        let common = self
+            .common
+            .get(&reply)
+            .copied()
+            .unwrap_or(variants.len())
+            .min(variants.len());
+        let index = self
+            .picker
+            .pick(reply, common, variants.len() - common)
+            .min(variants.len() - 1);
         let samples = Arc::clone(&variants[index]);
         let duration =
             Duration::from_secs_f64(samples.len() as f64 / f64::from(self.output.device_rate));
@@ -243,25 +257,6 @@ fn needs_reopen(kind: cpal::ErrorKind) -> bool {
     crate::capture::is_fatal(kind)
 }
 
-/// Индекс варианта: случайный, но не тот же, что в прошлый раз.
-fn pick(len: usize, last: Option<usize>, random: u64) -> usize {
-    match (len, last) {
-        (0 | 1, _) => 0,
-        (_, Some(last)) if last < len => {
-            let offset = 1 + (random as usize) % (len - 1);
-            (last + offset) % len
-        }
-        _ => (random as usize) % len,
-    }
-}
-
-fn xorshift(mut x: u64) -> u64 {
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    x
-}
-
 fn seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -363,39 +358,5 @@ mod tests {
             player.output.broken.load(Ordering::Relaxed),
             "рано для новой попытки"
         );
-    }
-
-    #[test]
-    fn pick_never_repeats_last_variant() {
-        let mut rng = 12345u64;
-        let mut last = None;
-        for _ in 0..200 {
-            rng = xorshift(rng);
-            let i = pick(3, last, rng);
-            assert!(i < 3);
-            assert_ne!(Some(i), last);
-            last = Some(i);
-        }
-    }
-
-    #[test]
-    fn pick_handles_single_and_stale_last() {
-        assert_eq!(pick(1, Some(0), 99), 0);
-        assert_eq!(pick(0, None, 99), 0);
-        assert!(pick(2, Some(7), 99) < 2);
-    }
-
-    #[test]
-    fn all_variants_get_used() {
-        let mut rng = 1u64;
-        let mut seen = [false; 4];
-        let mut last = None;
-        for _ in 0..100 {
-            rng = xorshift(rng);
-            let i = pick(4, last, rng);
-            seen[i] = true;
-            last = Some(i);
-        }
-        assert!(seen.iter().all(|&s| s));
     }
 }

@@ -10,7 +10,7 @@ DNSMOS (quality.py), разборчивость (распознавание пр
 Источник — out/tts (Chatterbox, clone.py) или out/f5 (ESpeech, clone_f5.py).
 Итог — out/<источник>_best/<id>.wav (громкость как у эталона), отчёт —
 out/<источник>_report.csv.
-Запуск: tools\\voice\\.venv\\Scripts\\python.exe tools\\voice\\pick_tts.py [tts | f5]
+Запуск: tools\\voice\\.venv\\Scripts\\python.exe tools\\voice\\pick_tts.py [tts | f5] [начало id]
 """
 
 from __future__ import annotations
@@ -31,6 +31,9 @@ from verify import OUT, load, recognizer, transcribe
 
 TTS = OUT / (sys.argv[1] if len(sys.argv) > 1 else "tts")
 BEST = OUT / f"{TTS.name}_best"
+# Только фразы с этим началом id (новый раунд): прежние итоги не трогаются,
+# отчёт — в отдельный файл.
+ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
 MIN_WORDS = 0.8
 
 
@@ -45,7 +48,7 @@ def main() -> None:
 
     BEST.mkdir(parents=True, exist_ok=True)
     rows, by_ref = [], defaultdict(list)
-    for phrase_dir in sorted(p for p in TTS.iterdir() if p.is_dir()):
+    for phrase_dir in sorted(p for p in TTS.iterdir() if p.is_dir() and p.name.startswith(ONLY)):
         text = (phrase_dir / "text.txt").read_text(encoding="utf-8")
         expected = words(text)
         takes = []
@@ -96,7 +99,8 @@ def main() -> None:
     target = meter.integrated_loudness(sf.read(ref_path, dtype="float32")[0])
     for r in rows:
         polish(BEST / f"{r['id']}.wav", target)
-    with open(OUT / f"{TTS.name}_report.csv", "w", newline="", encoding="utf-8-sig") as f:
+    suffix = f"_{ONLY.rstrip('_')}" if ONLY else ""
+    with open(OUT / f"{TTS.name}_report{suffix}.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter=";")
         writer.writeheader()
         writer.writerows(rows)

@@ -26,6 +26,7 @@ use jarvis_app::claude_task::{
 use jarvis_app::memory::{DayLog, Memory};
 use jarvis_app::mic_watch::{MicWatch, SpeakState};
 use jarvis_app::notify;
+use jarvis_app::phrasing::{self, Phrasing};
 use jarvis_app::resolver::{
     BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
     BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_MEMORY_FORGET,
@@ -585,6 +586,8 @@ pub struct Core {
     quiet: bool,
     alarm_clip: Clip,
     toast_icon: Option<PathBuf>,
+    /// Варианты фраз синтеза (не повторять последние, иногда — с шуткой).
+    phrasing: Phrasing,
 }
 
 impl Core {
@@ -746,6 +749,7 @@ impl Core {
             quiet: false,
             alarm_clip: timer::alarm_clip(),
             toast_icon: p.toast_icon,
+            phrasing: Phrasing::new(),
         })
     }
 
@@ -1773,7 +1777,8 @@ impl Core {
         self.pipeline.set_transcribing(true);
         self.apply(Event::Asked);
         tracing::info!("диктовка — слушаю");
-        if !self.speak("Слушаю, сэр.".into(), Purpose::Notice) {
+        let text = self.phrasing.say(&phrasing::LISTENING, &[]);
+        if !self.speak(text, Purpose::Notice) {
             self.play(Reply::Wake);
         }
     }
@@ -1853,7 +1858,8 @@ impl Core {
                 tracing::info!("записал в заметку");
                 // Нейросеть видит последние записи — обновить.
                 self.send_memory_block();
-                if !self.speak("Записал, сэр.".into(), Purpose::Notice) {
+                let text = self.phrasing.say(&phrasing::NOTE_SAVED, &[]);
+                if !self.speak(text, Purpose::Notice) {
                     self.play(Reply::Done);
                 }
                 self.apply(Event::ActionFinished { reply: None });
@@ -1939,7 +1945,8 @@ impl Core {
                 };
                 self.claude = Some(job);
                 self.update_panel(|p| p.set_stage(Stage::Refining, Instant::now()));
-                self.say_or(None, "Формирую задачу, сэр.");
+                let text = self.phrasing.say(&phrasing::CLAUDE_COMPOSING, &[]);
+                self.say_or(None, &text);
                 let events = self.events.clone();
                 let spawned = std::thread::Builder::new()
                     .name("jarvis-claude-refine".into())
@@ -2042,7 +2049,8 @@ impl Core {
                 )))),
             });
         }
-        self.say_or(Some(Reply::Done), "Передаю Клоду, сэр.");
+        let text = self.phrasing.say(&phrasing::CLAUDE_HANDOFF, &[]);
+        self.say_or(Some(Reply::Done), &text);
         self.apply(Event::ActionFinished { reply: None });
     }
 
@@ -2133,10 +2141,8 @@ impl Core {
                     true,
                 );
                 if start_voice {
-                    self.claude_voice.push_back(VoiceNote::Text(
-                        "Клод приступил к задаче, сэр.".into(),
-                        None,
-                    ));
+                    let text = self.phrasing.say(&phrasing::CLAUDE_STARTED, &[]);
+                    self.claude_voice.push_back(VoiceNote::Text(text, None));
                 }
             }
             ClaudeMsg::Runner(RunnerEvent::Activity(what)) => {
@@ -2443,7 +2449,8 @@ impl Core {
                 Some((secs, Some(_))) => {
                     tracing::info!(secs, "таймер поставлен");
                     self.show_timers();
-                    self.say_or(Some(Reply::Done), &timer::set_speech(secs));
+                    let text = timer::set_speech(&mut self.phrasing, secs);
+                    self.say_or(Some(Reply::Done), &text);
                     "ok"
                 }
                 Some((_, None)) => {
@@ -2457,13 +2464,15 @@ impl Core {
             }
         } else if id == BUILTIN_TIMER_STATUS {
             let left = self.timers.left(now);
-            self.say_or(Some(Reply::Done), &timer::status_speech(&left));
+            let text = timer::status_speech(&mut self.phrasing, &left);
+            self.say_or(Some(Reply::Done), &text);
             if left.is_empty() { "nothing" } else { "ok" }
         } else {
             let cancelled = self.timers.cancel_all();
             tracing::info!(cancelled, "таймеры отменены");
             self.show_timers();
-            self.say_or(Some(Reply::Done), timer::cancel_speech(cancelled));
+            let text = timer::cancel_speech(&mut self.phrasing, cancelled);
+            self.say_or(Some(Reply::Done), &text);
             if cancelled == 0 { "nothing" } else { "ok" }
         };
         self.apply(Event::ActionFinished { reply: None });
@@ -2486,7 +2495,8 @@ impl Core {
                     !self.quiet,
                 );
                 if !self.quiet {
-                    self.alarms.push_back(timer::fired_speech(t.secs));
+                    let text = timer::fired_speech(&mut self.phrasing, t.secs);
+                    self.alarms.push_back(text);
                 }
             }
             self.show_timers();
@@ -2906,7 +2916,8 @@ impl Core {
             );
         } else {
             self.quiet = false;
-            if !self.speak("Снова на связи, сэр.".into(), Purpose::Notice) {
+            let text = self.phrasing.say(&phrasing::BACK_ONLINE, &[]);
+            if !self.speak(text, Purpose::Notice) {
                 self.play(Reply::Done);
             }
         }

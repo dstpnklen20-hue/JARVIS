@@ -229,11 +229,20 @@ fn check_voice_pack(root: &Path, config: &Config) -> Item {
                 .filter(|(_, n)| *n > 0)
                 .map(|(k, n)| format!("{k} ×{n}"))
                 .collect();
-            let notes = if greetings.is_empty() {
+            let mut notes = if greetings.is_empty() {
                 vec!["приветствий при запуске нет".to_owned()]
             } else {
                 vec![format!("приветствия: {}", greetings.join(", "))]
             };
+            let rare: Vec<String> = Reply::ALL
+                .iter()
+                .map(|r| (r.key(), pack.rare_variants(*r).len()))
+                .filter(|(_, n)| *n > 0)
+                .map(|(k, n)| format!("{k} ×{n}"))
+                .collect();
+            if !rare.is_empty() {
+                notes.push(format!("редкие (с шуткой): {}", rare.join(", ")));
+            }
             Item::new(
                 Status::Ok,
                 TITLE,

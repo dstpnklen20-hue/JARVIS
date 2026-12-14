@@ -7,6 +7,7 @@
 //! фраза должна целиком состоять из зачина «(поставь) таймер (на)» /
 //! «засеки» и длительности, иначе это не команда таймера.
 
+use crate::phrasing::{self, Phrasing};
 use std::time::{Duration, Instant};
 
 use jarvis_audio::wav::Clip;
@@ -240,32 +241,34 @@ pub fn short_label(secs: u64) -> String {
     parts.join(" ")
 }
 
-pub fn set_speech(secs: u64) -> String {
-    format!("Таймер на {}, сэр.", duration_words(secs))
+pub fn set_speech(p: &mut Phrasing, secs: u64) -> String {
+    p.say(&phrasing::TIMER_SET, &[&duration_words(secs)])
 }
 
-pub fn fired_speech(secs: u64) -> String {
-    format!("Сэр, время вышло. Таймер на {}.", duration_words(secs))
+pub fn fired_speech(p: &mut Phrasing, secs: u64) -> String {
+    p.say(&phrasing::TIMER_FIRED, &[&duration_words(secs)])
 }
 
 /// «Сколько осталось»: ближайший — первый.
-pub fn status_speech(left: &[Duration]) -> String {
+pub fn status_speech(p: &mut Phrasing, left: &[Duration]) -> String {
     match left {
-        [] => "Таймеров нет, сэр.".into(),
-        [one] => format!("Сработает через {}, сэр.", remaining_words(*one)),
-        [first, ..] => format!(
-            "Таймеров {}. Ближайший сработает через {}, сэр.",
-            number_words_masc(left.len() as u64),
-            remaining_words(*first)
+        [] => p.say(&phrasing::TIMERS_NONE, &[]),
+        [one] => p.say(&phrasing::TIMER_LEFT, &[&remaining_words(*one)]),
+        [first, ..] => p.say(
+            &phrasing::TIMERS_LEFT,
+            &[
+                &number_words_masc(left.len() as u64),
+                &remaining_words(*first),
+            ],
         ),
     }
 }
 
-pub fn cancel_speech(cancelled: usize) -> &'static str {
+pub fn cancel_speech(p: &mut Phrasing, cancelled: usize) -> String {
     match cancelled {
-        0 => "Таймеров нет, сэр.",
-        1 => "Таймер отменён, сэр.",
-        _ => "Таймеры отменены, сэр.",
+        0 => p.say(&phrasing::TIMERS_NONE, &[]),
+        1 => p.say(&phrasing::TIMER_CANCELLED, &[]),
+        _ => p.say(&phrasing::TIMERS_CANCELLED, &[]),
     }
 }
 
@@ -445,9 +448,10 @@ mod tests {
         assert_eq!(duration_words(82), "одну минуту двадцать две секунды");
         assert_eq!(duration_words(45), "сорок пять секунд");
         assert_eq!(duration_words(0), "ноль секунд");
-        assert_eq!(set_speech(300), "Таймер на пять минут, сэр.");
+        let p = &mut Phrasing::fixed();
+        assert_eq!(set_speech(p, 300), "Таймер на пять минут, сэр.");
         assert_eq!(
-            fired_speech(90),
+            fired_speech(p, 90),
             "Сэр, время вышло. Таймер на одну минуту тридцать секунд."
         );
     }
@@ -463,11 +467,13 @@ mod tests {
             "тридцать минут"
         );
         assert_eq!(remaining_words(Duration::ZERO), "одну секунду");
+        let p = &mut Phrasing::fixed();
         assert_eq!(
-            status_speech(&[Duration::from_secs(60), Duration::from_secs(600)]),
+            status_speech(p, &[Duration::from_secs(60), Duration::from_secs(600)]),
             "Таймеров два. Ближайший сработает через одну минуту, сэр."
         );
-        assert_eq!(status_speech(&[]), "Таймеров нет, сэр.");
+        assert_eq!(status_speech(p, &[]), "Таймеров нет, сэр.");
+        assert_eq!(cancel_speech(p, 2), "Таймеры отменены, сэр.");
     }
 
     #[test]
