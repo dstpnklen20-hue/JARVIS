@@ -1,5 +1,7 @@
 //! Планировщик Tik Tak для нейросети: расписание по дням («что у меня
-//! сегодня?»). Только чтение.
+//! сегодня?») — справка без вопроса; добавить задачу или событие
+//! ([`ADD_TOOL`]) — только после «да» пользователя: нейросеть лишь
+//! предлагает, вопрос задаёт и запись делает ядро.
 //!
 //! Джарвис не работает с базой Tik Tak сам — он запускает коннектор Tik Tak
 //! (MCP-сервер `tiktak-mcp.mjs`, тот же, что у Claude) через `node`, задаёт
@@ -20,6 +22,9 @@ use serde_json::{Value, json};
 use super::{LookupOutcome, LookupRecord, Lookups};
 
 pub const AGENDA_TOOL: &str = "planner_agenda";
+pub const ADD_TOOL: &str = "planner_add";
+/// Название задачи длиннее — не задача, а пересказ.
+const MAX_TITLE_CHARS: usize = 120;
 /// Больше дней за раз не нужно (и ответ был бы длинным).
 const MAX_DAYS: u64 = 14;
 /// Запуск node, вход и запрос к серверу Tik Tak — с запасом.
@@ -52,6 +57,206 @@ pub fn definition() -> Value {
             }
         }
     })
+}
+
+/// Что добавить (проверено: название — текст без служебных символов, дата и
+/// время — по формату).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerItem {
+    pub event: bool,
+    pub title: String,
+    pub date: Option<String>,
+    pub time: Option<String>,
+    pub end_time: Option<String>,
+}
+
+/// Просьба нейросети добавить (ждёт «да»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerRequest {
+    pub tool_use_id: String,
+    pub item: PlannerItem,
+}
+
+pub fn add_definition() -> Value {
+    json!({
+        "name": ADD_TOOL,
+        "description": "Предложить пользователю записать задачу или событие в его планировщик \
+            Tik Tak. Вызывай сам, когда в разговоре звучит конкретное дело или встреча, которое \
+            стоит не забыть («завтра в десять позвонить в банк», «в пятницу сдаю лабу», «в \
+            субботу день рождения у мамы»), — даже если пользователь не просил записать. Вызов \
+            и есть предложение: Джарвис сам спросит «Добавить в Тик Так …?» и запишет только \
+            после «да», поэтому не спрашивай об этом текстом и не говори, что уже записал. Не \
+            предлагай того, от чего пользователь уже отказался, и не дублируй уже предложенное. \
+            Задача — дело (дата и время — по желанию); событие — встреча или занятие в \
+            календаре (дата обязательна). Относительные даты считай от сегодняшней.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["task", "event"]},
+                "title": {"type": "string", "description": "Коротко, как запись в списке: «Позвонить в банк»"},
+                "date": {"type": "string", "description": "ГГГГ-ММ-ДД"},
+                "time": {"type": "string", "description": "ЧЧ:ММ, начало"},
+                "end_time": {"type": "string", "description": "ЧЧ:ММ, конец (для события)"}
+            },
+            "required": ["kind", "title"]
+        }
+    })
+}
+
+/// Вызов `planner_add` → проверенная просьба.
+pub fn parse_add(call: &ToolCall) -> Result<PlannerRequest, String> {
+    let input = call.input.as_ref().ok_or("неразборчивые параметры")?;
+    let text = |key: &str| -> Result<Option<String>, String> {
+        match input.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.trim().to_owned())),
+            Some(other) => Err(format!("{key}: «{other}» — нужна строка")),
+        }
+    };
+    let event = match text("kind")?.as_deref() {
+        Some("task") => false,
+        Some("event") => true,
+        other => return Err(format!("kind: «{}» — task или event", other.unwrap_or(""))),
+    };
+    let title = text("title")?.ok_or("нет названия")?;
+    if title.chars().count() > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
+        return Err(format!(
+            "название — одна строка до {MAX_TITLE_CHARS} символов"
+        ));
+    }
+    let date = text("date")?;
+    if let Some(d) = &date
+        && parse_date(d).is_none()
+    {
+        return Err(format!("date: «{d}» — нужна дата ГГГГ-ММ-ДД"));
+    }
+    let time = text("time")?;
+    let end_time = text("end_time")?;
+    for (key, value) in [("time", &time), ("end_time", &end_time)] {
+        if let Some(v) = value
+            && !valid_time(v)
+        {
+            return Err(format!("{key}: «{v}» — нужно время ЧЧ:ММ"));
+        }
+    }
+    if time.is_some() && date.is_none() {
+        return Err("время без даты — назови и дату".into());
+    }
+    if end_time.is_some() && time.is_none() {
+        return Err("конец без начала — назови и время начала".into());
+    }
+    if event && date.is_none() {
+        return Err("у события нужна дата".into());
+    }
+    Ok(PlannerRequest {
+        tool_use_id: call.id.clone(),
+        item: PlannerItem {
+            event,
+            title,
+            date,
+            time,
+            end_time,
+        },
+    })
+}
+
+fn parse_date(s: &str) -> Option<time::Date> {
+    if !valid_date(s) {
+        return None;
+    }
+    let year = s.get(0..4)?.parse().ok()?;
+    let month = time::Month::try_from(s.get(5..7)?.parse::<u8>().ok()?).ok()?;
+    let day = s.get(8..10)?.parse().ok()?;
+    time::Date::from_calendar_date(year, month, day).ok()
+}
+
+fn valid_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && s.get(0..2)
+            .and_then(|h| h.parse::<u8>().ok())
+            .is_some_and(|h| h < 24)
+        && s.get(3..5)
+            .and_then(|m| m.parse::<u8>().ok())
+            .is_some_and(|m| m < 60)
+        && b[0].is_ascii_digit()
+        && b[3].is_ascii_digit()
+}
+
+const MONTHS: [&str; 12] = [
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+];
+
+/// «на завтра, 10:00», «на 19 декабря, 18:00–20:00»; без даты — пусто.
+pub fn spoken_when(item: &PlannerItem, today: time::Date) -> String {
+    let Some(date) = item.date.as_deref().and_then(parse_date) else {
+        return String::new();
+    };
+    let day = match (date - today).whole_days() {
+        0 => "сегодня".to_owned(),
+        1 => "завтра".to_owned(),
+        2 => "послезавтра".to_owned(),
+        _ => format!(
+            "{} {}",
+            date.day(),
+            MONTHS[usize::from(u8::from(date.month())) - 1]
+        ),
+    };
+    let mut out = format!(" на {day}");
+    if let Some(time) = &item.time {
+        out.push_str(&format!(", {time}"));
+        if let Some(end) = &item.end_time {
+            out.push_str(&format!("–{end}"));
+        }
+    }
+    out
+}
+
+/// Вопрос вслух: «Добавить в Тик Так задачу «Позвонить в банк» на завтра, 10:00?»
+pub fn question(item: &PlannerItem, today: time::Date) -> String {
+    format!(
+        "Добавить в Тик Так {} «{}»{}?",
+        if item.event {
+            "событие"
+        } else {
+            "задачу"
+        },
+        item.title,
+        spoken_when(item, today)
+    )
+}
+
+/// Записать (подтверждено): инструмент коннектора и его параметры.
+pub fn add(connector: &Path, item: &PlannerItem) -> Result<String, String> {
+    let mut arguments = json!({ "title": item.title });
+    for (key, value) in [
+        ("date", &item.date),
+        ("time", &item.time),
+        ("end_time", &item.end_time),
+    ] {
+        if let Some(v) = value {
+            arguments[key] = json!(v);
+        }
+    }
+    let tool = if item.event {
+        "tiktak_create_event"
+    } else {
+        "tiktak_create_task"
+    };
+    call_tool(connector, tool, arguments)
 }
 
 /// Проверенные параметры: (from, days).
@@ -299,6 +504,73 @@ mod tests {
         assert_eq!(reply_text(&rpc_err), Err("плохие параметры".into()));
     }
 
+    fn add_call(input: Value) -> ToolCall {
+        ToolCall {
+            id: "7".into(),
+            name: ADD_TOOL.into(),
+            input: Some(input),
+        }
+    }
+
+    #[test]
+    fn add_parameters_are_checked() {
+        let ok = parse_add(&add_call(json!({
+            "kind": "task", "title": " Позвонить в банк ", "date": "2026-12-16", "time": "10:00"
+        })))
+        .unwrap();
+        assert_eq!(ok.tool_use_id, "7");
+        assert_eq!(ok.item.title, "Позвонить в банк");
+        assert!(!ok.item.event);
+        let no_date =
+            parse_add(&add_call(json!({"kind": "task", "title": "Купить хлеб"}))).unwrap();
+        assert_eq!(no_date.item.date, None);
+        for bad in [
+            json!({"kind": "note", "title": "x"}),
+            json!({"kind": "task"}),
+            json!({"kind": "task", "title": "а\nб"}),
+            json!({"kind": "task", "title": "x".repeat(200)}),
+            json!({"kind": "task", "title": "x", "date": "2026-02-30"}),
+            json!({"kind": "task", "title": "x", "date": "завтра"}),
+            json!({"kind": "task", "title": "x", "date": "2026-12-16", "time": "25:00"}),
+            json!({"kind": "task", "title": "x", "time": "10:00"}),
+            json!({"kind": "event", "title": "x"}),
+            json!({"kind": "event", "title": "x", "date": "2026-12-16", "end_time": "11:00"}),
+        ] {
+            assert!(parse_add(&add_call(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn question_names_what_and_when() {
+        let today = time::macros::date!(2026 - 12 - 15);
+        let item = |event, date: Option<&str>, time: Option<&str>, end: Option<&str>| PlannerItem {
+            event,
+            title: "Позвонить в банк".into(),
+            date: date.map(Into::into),
+            time: time.map(Into::into),
+            end_time: end.map(Into::into),
+        };
+        assert_eq!(
+            question(&item(false, Some("2026-12-16"), Some("10:00"), None), today),
+            "Добавить в Тик Так задачу «Позвонить в банк» на завтра, 10:00?"
+        );
+        assert_eq!(
+            question(&item(false, None, None, None), today),
+            "Добавить в Тик Так задачу «Позвонить в банк»?"
+        );
+        assert_eq!(
+            question(
+                &item(true, Some("2026-12-19"), Some("18:00"), Some("20:00")),
+                today
+            ),
+            "Добавить в Тик Так событие «Позвонить в банк» на 19 декабря, 18:00–20:00?"
+        );
+        assert_eq!(
+            spoken_when(&item(false, Some("2026-12-15"), None, None), today),
+            " на сегодня"
+        );
+    }
+
     #[test]
     fn missing_connector_is_an_error() {
         let err = call_tool(
@@ -307,6 +579,26 @@ mod tests {
             json!({}),
         );
         assert!(err.unwrap_err().contains("нет коннектора"));
+    }
+
+    /// Настоящая запись (создаёт задачу «Тест Джарвиса» во Входящих):
+    /// `JARVIS_TIKTAK_ADD=путь cargo test -p jarvis-app tiktak_live_add -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tiktak_live_add() {
+        let Ok(path) = std::env::var("JARVIS_TIKTAK_ADD") else {
+            return;
+        };
+        let item = PlannerItem {
+            event: false,
+            title: "Тест Джарвиса — можно удалить".into(),
+            date: None,
+            time: None,
+            end_time: None,
+        };
+        let started = Instant::now();
+        let text = add(Path::new(&path), &item).unwrap();
+        eprintln!("{} мс: {text}", started.elapsed().as_millis());
     }
 
     /// Настоящий коннектор и аккаунт (только чтение):

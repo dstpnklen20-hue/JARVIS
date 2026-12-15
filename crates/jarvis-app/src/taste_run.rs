@@ -57,7 +57,12 @@ pub fn run(
     let setup = Setup {
         // Без долгой памяти: факты личные и не уходят разным компаниям.
         system: system_prompt(&today(), None),
-        tools: tool_list(&tool_commands(&registry), config.memory.enabled, None),
+        tools: tool_list(
+            &tool_commands(&registry),
+            config.memory.enabled,
+            false,
+            None,
+        ),
         context: question_context(local_now(), None),
     };
     let clients: Vec<taste::Contestant> = models

@@ -23,6 +23,7 @@ use jarvis_app::brain::{
 use jarvis_app::claude_task::{
     self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
 };
+use jarvis_app::lookup::tiktak::{self, PlannerRequest};
 use jarvis_app::memory::{DayLog, Memory};
 use jarvis_app::mic_watch::{MicWatch, SpeakState};
 use jarvis_app::notify;
@@ -30,10 +31,10 @@ use jarvis_app::phrasing::{self, Phrasing};
 use jarvis_app::resolver::{
     BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
     BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_MEMORY_FORGET,
-    BUILTIN_QUIET_OFF, BUILTIN_QUIET_ON, BUILTIN_RELOAD_COMMANDS, BUILTIN_SLEEP, BUILTIN_STOP,
-    BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS, CommandResolver, EXACT_SCORE,
-    EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases, is_builtin, is_dialog_pair,
-    is_quiet_pair, spoken_phrase,
+    BUILTIN_PLANNER_ADD, BUILTIN_QUIET_OFF, BUILTIN_QUIET_ON, BUILTIN_RELOAD_COMMANDS,
+    BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS,
+    CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases,
+    is_builtin, is_dialog_pair, is_quiet_pair, spoken_phrase,
 };
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::sleep::{self as dream_sleep, Dream, SleepState, Task as SleepTask};
@@ -260,6 +261,7 @@ struct AnswerTurn {
     failure: Option<Failure>,
     commands: Vec<CommandRequest>,
     memory: Vec<MemoryRequest>,
+    planner: Vec<PlannerRequest>,
 }
 
 /// Откуда аварийная остановка.
@@ -547,6 +549,9 @@ pub struct Core {
     memory_forget: VecDeque<MemoryRequest>,
     /// «Забудь», о котором сейчас спрашиваем.
     memory_pending: Option<MemoryRequest>,
+    /// Предложения нейросети записать в Tik Tak — по одному вопросу.
+    planner_queue: VecDeque<PlannerRequest>,
+    planner_pending: Option<PlannerRequest>,
     /// Папка данных (память, журнал разговоров).
     data_dir: PathBuf,
     /// Последнее обращение к Джарвису — «сон» ждёт тишины.
@@ -728,6 +733,8 @@ impl Core {
             memory,
             memory_forget: VecDeque::new(),
             memory_pending: None,
+            planner_queue: VecDeque::new(),
+            planner_pending: None,
             data_dir: p.data_dir.clone(),
             last_activity: Instant::now(),
             sleep_job: None,
@@ -1426,6 +1433,11 @@ impl Core {
                 Some(question) => Some(question),
                 None => return,
             }
+        } else if id == BUILTIN_PLANNER_ADD {
+            match self.planner_question() {
+                Some(question) => Some(question),
+                None => return,
+            }
         } else {
             None
         };
@@ -1502,6 +1514,10 @@ impl Core {
             answered_by: None,
         });
 
+        if id == BUILTIN_PLANNER_ADD {
+            self.execute_planner_add(generation, approval);
+            return;
+        }
         if id == BUILTIN_MEMORY_FORGET {
             self.executing = Some(Running {
                 id: id.to_owned(),
@@ -2706,6 +2722,7 @@ impl Core {
             failure: None,
             commands: Vec::new(),
             memory: Vec::new(),
+            planner: Vec::new(),
         });
         self.apply(Event::Question);
         // Ответ бывает длинным — «стоп» должен слышаться и пока Джарвис говорит.
@@ -2743,11 +2760,13 @@ impl Core {
                 generation,
                 commands,
                 memory,
+                planner,
             } if current(generation, &self.answer) => {
                 if let Some(answer) = self.answer.as_mut() {
                     answer.done = true;
                     answer.commands = commands;
                     answer.memory = memory;
+                    answer.planner = planner;
                 }
             }
             BrainEvent::Failed {
@@ -3066,6 +3085,7 @@ impl Core {
         if answer.failure.is_none() {
             self.llm_follow_up = true;
             self.llm_commands.extend(answer.commands);
+            self.planner_queue.extend(answer.planner);
         }
         self.apply(Event::ActionFinished { reply: None });
         if answer.failure.is_none() {
@@ -3175,6 +3195,118 @@ impl Core {
         });
         self.apply(Event::NeedPermission(BUILTIN_MEMORY_FORGET.to_owned()));
         true
+    }
+
+    /// Следующее предложение записать в Tik Tak — вопрос. `true` — задан.
+    fn next_planner_add(&mut self, now: Instant) -> bool {
+        let Some(request) = self.planner_queue.pop_front() else {
+            return false;
+        };
+        tracing::info!(
+            event = request.item.event,
+            "спрашиваю, добавить ли в Tik Tak"
+        );
+        *self.llm_tool.borrow_mut() = Some(request.tool_use_id.clone());
+        let heard = Heard {
+            text: format!("нейросеть: добавить в Tik Tak «{}»", request.item.title),
+            score: 1.0,
+            slots: SlotValues::new(),
+            at: now,
+        };
+        self.planner_pending = Some(request);
+        self.pending = Some(Pending {
+            id: BUILTIN_PLANNER_ADD.to_owned(),
+            heard,
+            offer_always: false,
+        });
+        self.apply(Event::NeedPermission(BUILTIN_PLANNER_ADD.to_owned()));
+        true
+    }
+
+    /// Вопрос и окно для «добавить в Tik Tak».
+    fn planner_question(&self) -> Option<(String, DialogSpec)> {
+        let item = &self.planner_pending.as_ref()?.item;
+        let today = local_now().date();
+        let speech = tiktak::question(item, today);
+        let when = tiktak::spoken_when(item, today);
+        let text = format!(
+            "{}: {}{}\n\nОтветьте голосом («да» / «нет») или кнопкой.",
+            if item.event {
+                "Событие"
+            } else {
+                "Задача"
+            },
+            item.title,
+            if when.is_empty() {
+                String::new()
+            } else {
+                format!("\nКогда:{}", when.trim_start_matches(" на"))
+            }
+        );
+        let spec = DialogSpec {
+            title: "Джарвис — Tik Tak".into(),
+            heading: "Добавить в Tik Tak?".into(),
+            text,
+            buttons: vec![
+                DialogButton {
+                    id: BUTTON_YES,
+                    label: "Да, добавить".into(),
+                },
+                DialogButton {
+                    id: BUTTON_NO,
+                    label: "Нет".into(),
+                },
+            ],
+            default_button: BUTTON_NO,
+        };
+        Some((speech, spec))
+    }
+
+    /// Записать в Tik Tak (подтверждено) — в своём потоке: коннектор
+    /// отвечает около секунды, ядро в это время не ждёт.
+    fn execute_planner_add(&mut self, generation: u64, approval: Approval) {
+        self.executing = Some(Running {
+            id: BUILTIN_PLANNER_ADD.to_owned(),
+            command: None,
+            started: Instant::now(),
+            deadline: ACTION_TIMEOUT,
+            approval,
+        });
+        let events = self.events.clone();
+        let Some(request) = self.planner_pending.take() else {
+            let _ = events.send(CoreMsg::ActionDone {
+                generation,
+                result: Err(ActionError::Invalid("нечего добавлять".into())),
+            });
+            return;
+        };
+        let connector = self.config.tiktak.connector.clone();
+        let spawned = std::thread::Builder::new()
+            .name("jarvis-tiktak-add".into())
+            .spawn(move || {
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| tiktak::add(&connector, &request.item)))
+                        .unwrap_or_else(|_| Err("паника".into()));
+                let result = match result {
+                    Ok(_) => {
+                        tracing::info!(event = request.item.event, "добавлено в Tik Tak");
+                        Ok(Outcome::Done)
+                    }
+                    Err(why) => {
+                        tracing::warn!(%why, "в Tik Tak не добавлено");
+                        Err(ActionError::Invalid(why))
+                    }
+                };
+                let _ = events.send(CoreMsg::ActionDone { generation, result });
+            });
+        if let Err(e) = spawned {
+            let _ = self.events.send(CoreMsg::ActionDone {
+                generation,
+                result: Err(ActionError::Invalid(format!(
+                    "не удалось запустить поток: {e}"
+                ))),
+            });
+        }
     }
 
     /// Вопрос и окно для «забудь».
@@ -3566,7 +3698,7 @@ impl Core {
         if !free {
             return;
         }
-        if self.next_memory_forget(now) {
+        if self.next_memory_forget(now) || self.next_planner_add(now) {
             return;
         }
         let Some(request) = self.llm_commands.pop_front() else {
@@ -4167,6 +4299,7 @@ fn spawn_brain(
         },
         memory_tool: memory,
         lookups: jarvis_app::lookup::from_config(config),
+        planner_tool: config.llm.enabled && config.tiktak.enabled,
     };
     Brain::spawn(
         factory,

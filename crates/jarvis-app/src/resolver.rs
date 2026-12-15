@@ -70,6 +70,9 @@ pub const BUILTIN_FORGET_PERMISSIONS: &str = "builtin:forget_permissions";
 /// «Забудь …» из долгой памяти по просьбе нейросети — с подтверждением.
 /// Фразы у неё нет: просьбу разбирает нейросеть (инструмент `memory`).
 pub const BUILTIN_MEMORY_FORGET: &str = "builtin:memory_forget";
+/// «Добавить в Tik Tak» по предложению нейросети — с подтверждением (вопрос
+/// и есть предложение). Фразы нет: предлагает нейросеть (`planner_add`).
+pub const BUILTIN_PLANNER_ADD: &str = "builtin:planner_add";
 pub const BUILTIN_RELOAD_COMMANDS: &str = "builtin:reload_commands";
 pub const BUILTIN_DIALOG_ON: &str = "builtin:dialog_on";
 pub const BUILTIN_DIALOG_OFF: &str = "builtin:dialog_off";

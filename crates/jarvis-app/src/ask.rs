@@ -107,6 +107,7 @@ pub fn run(
             day_log: DayLog::disabled(),
             memory_tool: memory.is_some(),
             lookups: jarvis_app::lookup::from_config(config),
+            planner_tool: false,
         },
         Box::new(move |e| {
             let _ = tx.send(e);

@@ -32,6 +32,7 @@ use jarvis_llm::tools::{
 use jarvis_llm::{AssistantTurn, LanguageModel, LlmError, Request, ToolCall, persona};
 use serde_json::Value;
 
+use crate::lookup::tiktak::{self, PlannerRequest};
 use crate::lookup::{LOOKUP_DEADLINE, LookupRecord, Lookups, run_cancellable};
 use crate::memory::{DayLog, Exchange};
 use crate::resolver::spoken_phrase;
@@ -76,6 +77,8 @@ pub enum BrainEvent {
         generation: u64,
         commands: Vec<CommandRequest>,
         memory: Vec<MemoryRequest>,
+        /// Предложения записать в Tik Tak (ждут «да»).
+        planner: Vec<PlannerRequest>,
     },
     Failed {
         generation: u64,
@@ -136,6 +139,8 @@ pub struct BrainOptions {
     pub memory_tool: bool,
     /// Справки из интернета (`search.enabled`); `None` — нет.
     pub lookups: Option<Arc<dyn Lookups>>,
+    /// Давать модели «добавить в Tik Tak» (`tiktak.enabled`).
+    pub planner_tool: bool,
 }
 
 /// Ручка потока. При удалении поток завершается.
@@ -202,11 +207,15 @@ impl Brain {
 pub fn tool_list(
     commands: &[ToolCommand],
     memory_tool: bool,
+    planner_tool: bool,
     lookups: Option<&dyn Lookups>,
 ) -> Vec<Value> {
     let mut tools = vec![tool_definition(commands)];
     if memory_tool {
         tools.push(memory_tool_definition());
+    }
+    if planner_tool {
+        tools.push(tiktak::add_definition());
     }
     if let Some(lookups) = lookups {
         tools.extend(lookups.definitions());
@@ -227,15 +236,24 @@ pub fn system_prompt(date: &str, memory: Option<&str>) -> String {
 /// `searched` — в этом ответе модель видела результаты поиска (текст чужих
 /// сайтов): память и команды отклоняются — их могла подсказать вставка на
 /// странице; пользователь попросит отдельно.
+struct Sorted {
+    commands: Vec<CommandRequest>,
+    memory: Vec<MemoryRequest>,
+    planner: Vec<PlannerRequest>,
+    rejected: Vec<ToolOutcome>,
+}
+
 fn sort_calls(
     calls: &[ToolCall],
     commands: &[ToolCommand],
     memory_tool: bool,
+    planner_tool: bool,
     lookups: Option<&dyn Lookups>,
     searched: bool,
-) -> (Vec<CommandRequest>, Vec<MemoryRequest>, Vec<ToolOutcome>) {
+) -> Sorted {
     let mut requested = Vec::new();
     let mut memory = Vec::new();
+    let mut planner = Vec::new();
     let mut rejected = Vec::new();
     for call in calls {
         let parsed = if lookups.is_some_and(|l| l.handles(&call.name)) {
@@ -248,6 +266,8 @@ fn sort_calls(
             )
         } else if memory_tool && call.name == MEMORY_TOOL {
             parse_memory_call(call).map(|m| memory.push(m))
+        } else if planner_tool && call.name == tiktak::ADD_TOOL {
+            tiktak::parse_add(call).map(|p| planner.push(p))
         } else {
             parse_call(call, commands).map(|c| requested.push(c))
         };
@@ -260,7 +280,12 @@ fn sort_calls(
             });
         }
     }
-    (requested, memory, rejected)
+    Sorted {
+        commands: requested,
+        memory,
+        planner,
+        rejected,
+    }
 }
 
 /// Запись для журнала дня: `answer` — текст всех ходов ответа, `looked` —
@@ -314,6 +339,7 @@ fn worker(
         day_log,
         memory_tool,
         lookups,
+        planner_tool,
     } = options;
     let mut memory_block: Option<String> = None;
     if let Some(ledger) = ledger.as_mut() {
@@ -324,7 +350,7 @@ fn worker(
     }
     let mut model: Option<Box<dyn LanguageModel>> = None;
     let mut conversation = Conversation::new(memory);
-    let mut tools = tool_list(&commands, memory_tool, lookups.as_deref());
+    let mut tools = tool_list(&commands, memory_tool, planner_tool, lookups.as_deref());
     // Подсказка фиксируется на весь разговор (дата — при его начале).
     let mut system = String::new();
     while let Ok(request) = rx.recv() {
@@ -332,7 +358,7 @@ fn worker(
             BrainRequest::Outcome(outcome) => conversation.record_outcome(outcome),
             BrainRequest::Commands(list) => {
                 commands = list;
-                tools = tool_list(&commands, memory_tool, lookups.as_deref());
+                tools = tool_list(&commands, memory_tool, planner_tool, lookups.as_deref());
                 conversation.reset();
             }
             BrainRequest::Forget => conversation.reset(),
@@ -483,10 +509,16 @@ fn worker(
                         });
                     }
                     Ok(turn) => {
-                        let (requested, memory_requests, rejected) = sort_calls(
+                        let Sorted {
+                            commands: requested,
+                            memory: memory_requests,
+                            planner,
+                            rejected,
+                        } = sort_calls(
                             &turn.tool_calls,
                             &commands,
                             memory_tool,
+                            planner_tool,
                             lookups.as_deref(),
                             searched,
                         );
@@ -513,7 +545,8 @@ fn worker(
                         // честного «не удалось».
                         let silent = text.get(round_start..).unwrap_or("").trim().is_empty()
                             && requested.is_empty()
-                            && memory_requests.is_empty();
+                            && memory_requests.is_empty()
+                            && planner.is_empty();
                         if silent && rounds > 0 {
                             tracing::warn!("после справки нейросеть ничего не ответила");
                             events(BrainEvent::Failed {
@@ -525,6 +558,7 @@ fn worker(
                                 generation,
                                 commands: requested,
                                 memory: memory_requests,
+                                planner,
                             });
                         }
                         // После `Done`: запись (с шифрованием) не задерживает речь.
@@ -1133,6 +1167,7 @@ mod tests {
             day_log: DayLog::disabled(),
             memory_tool: true,
             lookups: None,
+            planner_tool: false,
         }
     }
 
@@ -1205,6 +1240,47 @@ mod tests {
             match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 BrainEvent::Done { memory, .. } => return memory,
                 BrainEvent::Failed { failure, .. } => panic!("{failure:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn planner_add_goes_to_core_only_when_enabled() {
+        let add = |id: &str| {
+            let mut t = memory_turn("", id, json!({}));
+            let input = json!({"kind": "task", "title": "Позвонить в банк", "date": "2026-12-16"});
+            t.blocks[1] =
+                json!({"type": "tool_use", "id": id, "name": tiktak::ADD_TOOL, "input": input});
+            t.tool_calls[0].name = tiktak::ADD_TOOL.into();
+            t.tool_calls[0].input = Some(input);
+            t
+        };
+        let mut opts = options();
+        opts.planner_tool = true;
+        let (brain, rx, probe) = spawn_with(vec![Ok(add("p1"))], opts);
+        brain.ask(1, "завтра надо позвонить в банк".into(), None);
+        let planner = loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                BrainEvent::Done { planner, .. } => break planner,
+                BrainEvent::Failed { failure, .. } => panic!("{failure:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(planner.len(), 1);
+        assert_eq!(planner[0].tool_use_id, "p1");
+        assert_eq!(planner[0].item.title, "Позвонить в банк");
+        assert!(probe.tools.lock().unwrap().iter().all(|&n| n == 3));
+        // Выключено — инструмента нет, вызов отклоняется, ядру ничего.
+        let (brain, rx, _) = spawn_with(vec![Ok(add("p2"))], options());
+        brain.ask(1, "завтра надо позвонить в банк".into(), None);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                BrainEvent::Done { planner, .. } => {
+                    assert!(planner.is_empty());
+                    break;
+                }
+                BrainEvent::Failed { .. } => break,
                 _ => {}
             }
         }

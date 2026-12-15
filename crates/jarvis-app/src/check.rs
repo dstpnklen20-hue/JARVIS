@@ -149,6 +149,7 @@ fn collect(explicit_root: Option<&Path>) -> (String, Vec<Item>) {
         items.push(check_permissions(&root));
         items.extend(check_llm(&root, config));
         items.push(check_search(config));
+        items.push(check_tiktak(config));
         items.push(match crate::daemon::check_hotkey(config) {
             Ok(Some(spec)) => Item::new(
                 Status::Ok,
@@ -423,6 +424,35 @@ fn check_search(config: &Config) -> Item {
         _ => Status::Warn,
     };
     Item::new(status, TITLE, format!("погода, курсы ЦБ, поиск; {city}")).with_notes(notes)
+}
+
+fn check_tiktak(config: &Config) -> Item {
+    const TITLE: &str = "Tik Tak";
+    if !config.tiktak.enabled {
+        return Item::new(Status::Skip, TITLE, "выключен ([tiktak] enabled = false)");
+    }
+    if !config.llm.enabled {
+        return Item::new(Status::Skip, TITLE, "нужна нейросеть ([llm] enabled)");
+    }
+    // Настоящий вопрос коннектору (только чтение): node, вход, сервер.
+    let started = std::time::Instant::now();
+    match jarvis_app::lookup::tiktak::call_tool(
+        &config.tiktak.connector,
+        "tiktak_agenda",
+        serde_json::json!({ "days": 1 }),
+    ) {
+        Ok(_) => Item::new(
+            Status::Ok,
+            TITLE,
+            format!(
+                "коннектор отвечает за {} мс: расписание и «добавить» (с вашим «да»)",
+                started.elapsed().as_millis()
+            ),
+        ),
+        Err(why) => Item::new(Status::Fail, TITLE, why).with_notes(vec![
+            "вход в аккаунт: node \"<путь к tiktak-mcp.mjs>\" login".to_owned(),
+        ]),
+    }
 }
 
 fn check_llm(root: &Path, config: &Config) -> Vec<Item> {
