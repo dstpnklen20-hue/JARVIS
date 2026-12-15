@@ -238,6 +238,14 @@ enabled = false
 # Джарвис спросит, где смотреть.
 city = ""
 
+[tiktak]
+# Планировщик Tik Tak для нейросети (нужен [llm]): «что у меня сегодня?», «что
+# на неделе?». Через коннектор Tik Tak (F:\Tik Tak app\mcp — вход в аккаунт его
+# командой login); нужен Node.js. Задачи уходят в нейросеть как часть разговора.
+enabled = false
+# Полный путь к tiktak-mcp.mjs, например 'F:\Tik Tak app\mcp\dist\tiktak-mcp.mjs'.
+connector = ''
+
 [logging]
 # Уровень: trace, debug, info, warn, error.
 # Можно задать по компонентам: "info,jarvis_core=debug".

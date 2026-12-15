@@ -26,6 +26,7 @@ use serde_json::Value;
 
 pub mod rates;
 pub mod search;
+pub mod tiktak;
 pub mod weather;
 
 pub const WEATHER_TOOL: &str = "weather";
@@ -227,21 +228,79 @@ impl Default for Endpoints {
 /// Справки по настройкам: `[search] enabled` и нейросеть включены — настоящие,
 /// иначе `None`. Клиент не создался — без справок (в лог).
 pub fn from_config(config: &jarvis_core::Config) -> Option<Arc<dyn Lookups>> {
-    if !(config.llm.enabled && config.search.enabled) {
+    if !config.llm.enabled {
         return None;
     }
-    match WebLookups::new(&config.search.city) {
-        Ok(lookups) => {
-            tracing::info!(
-                city_set = !config.search.city.trim().is_empty(),
-                search_key = matches!(jarvis_llm::secrets::search_key(), Ok(Some(_))),
-                "справки из интернета включены: погода, курсы ЦБ, поиск"
-            );
-            Some(Arc::new(lookups))
+    let mut parts: Vec<Arc<dyn Lookups>> = Vec::new();
+    if config.search.enabled {
+        match WebLookups::new(&config.search.city) {
+            Ok(lookups) => {
+                tracing::info!(
+                    city_set = !config.search.city.trim().is_empty(),
+                    search_key = matches!(jarvis_llm::secrets::search_key(), Ok(Some(_))),
+                    "справки из интернета включены: погода, курсы ЦБ, поиск"
+                );
+                parts.push(Arc::new(lookups));
+            }
+            Err(e) => {
+                tracing::error!(error = %jarvis_core::error_chain(&e), "справки не включились");
+            }
         }
-        Err(e) => {
-            tracing::error!(error = %jarvis_core::error_chain(&e), "справки не включились");
-            None
+    }
+    if config.tiktak.enabled {
+        tracing::info!(connector = %config.tiktak.connector.display(), "Tik Tak для нейросети включён: расписание");
+        parts.push(Arc::new(tiktak::Tiktak::new(
+            config.tiktak.connector.clone(),
+        )));
+    }
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(Arc::new(Combined(parts))),
+    }
+}
+
+/// Несколько наборов справок как один: вызов уходит тому, кто его понимает.
+pub struct Combined(pub Vec<Arc<dyn Lookups>>);
+
+impl Combined {
+    fn owner(&self, name: &str) -> Option<&Arc<dyn Lookups>> {
+        self.0.iter().find(|l| l.handles(name))
+    }
+}
+
+impl Lookups for Combined {
+    fn definitions(&self) -> Vec<Value> {
+        self.0.iter().flat_map(|l| l.definitions()).collect()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        self.owner(name).is_some()
+    }
+
+    fn untrusted(&self, name: &str) -> bool {
+        self.owner(name).is_some_and(|l| l.untrusted(name))
+    }
+
+    fn describe(&self, call: &ToolCall) -> String {
+        self.owner(&call.name)
+            .map_or_else(|| call.name.clone(), |l| l.describe(call))
+    }
+
+    fn args(&self, call: &ToolCall) -> SlotValues {
+        self.owner(&call.name)
+            .map_or_else(SlotValues::new, |l| l.args(call))
+    }
+
+    fn run(&self, call: &ToolCall) -> LookupOutcome {
+        match self.owner(&call.name) {
+            Some(l) => l.run(call),
+            None => failed(
+                call,
+                Instant::now(),
+                &format!("неизвестная справка {}", call.name),
+                SlotValues::new(),
+            ),
         }
     }
 }

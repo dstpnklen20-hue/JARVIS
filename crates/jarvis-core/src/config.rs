@@ -50,6 +50,7 @@ pub struct Config {
     pub llm: Llm,
     pub memory: Memory,
     pub search: Search,
+    pub tiktak: Tiktak,
     pub logging: Logging,
     pub paths: Paths,
     /// Каталог моделей посредника (`config/models.toml`) — не раздел
@@ -297,6 +298,17 @@ pub struct Memory {
     pub sleep_idle_mins: u32,
     /// Сколько дней хранить разобранный журнал разговоров.
     pub keep_days: u32,
+}
+
+/// Справки из интернета для нейросети (погода, курсы валют): запрос уходит
+/// Планировщик Tik Tak (задачи и события пользователя) — через его коннектор
+/// (MCP-сервер `tiktak-mcp.mjs`, вход в аккаунт — его командой `login`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tiktak {
+    pub enabled: bool,
+    /// Путь к `tiktak-mcp.mjs` (запускается через `node`).
+    pub connector: PathBuf,
 }
 
 /// Справки из интернета для нейросети (погода, курсы валют): запрос уходит
@@ -708,6 +720,20 @@ impl Config {
             MEMORY_KEEP_DAYS_RANGE.contains(&self.memory.keep_days),
             "memory.keep_days",
             out_of_range(self.memory.keep_days, &MEMORY_KEEP_DAYS_RANGE),
+        );
+        check(
+            !self.tiktak.enabled
+                || (self.tiktak.connector.is_absolute()
+                    && self
+                        .tiktak
+                        .connector
+                        .extension()
+                        .is_some_and(|e| e == "mjs" || e == "js")),
+            "tiktak.connector",
+            format!(
+                "«{}» — полный путь к tiktak-mcp.mjs (коннектор Tik Tak)",
+                self.tiktak.connector.display()
+            ),
         );
         check(
             valid_city(&self.search.city),
