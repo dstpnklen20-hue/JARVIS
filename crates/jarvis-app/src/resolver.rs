@@ -76,6 +76,9 @@ pub const BUILTIN_PLANNER_ADD: &str = "builtin:planner_add";
 pub const BUILTIN_RELOAD_COMMANDS: &str = "builtin:reload_commands";
 pub const BUILTIN_DIALOG_ON: &str = "builtin:dialog_on";
 pub const BUILTIN_DIALOG_OFF: &str = "builtin:dialog_off";
+/// «Сменим тему» — забыть текущий разговор с нейросетью (долгая память —
+/// не трогается).
+pub const BUILTIN_NEW_TOPIC: &str = "builtin:new_topic";
 /// Отключиться: не слушать даже «Джарвис», но остаться открытым (пауза;
 /// включить — щелчок по реактору или «Пауза» в трее).
 pub const BUILTIN_SLEEP: &str = "builtin:sleep";
@@ -240,6 +243,16 @@ const BUILTINS: &[(&str, &[&str])] = &[
             "конец диалога",
         ],
     ),
+    (
+        BUILTIN_NEW_TOPIC,
+        &[
+            "сменим тему",
+            "сменить тему",
+            "новая тема",
+            "давай о другом",
+            "начнём сначала",
+        ],
+    ),
 ];
 
 /// «Включи» и «выключи режим диалога» различаются двумя буквами — их
@@ -331,11 +344,12 @@ impl CommandResolver {
     /// Команда, которую частичный текст определяет без ожидания: точная
     /// фраза или однозначное начало фразы (см. `CommandMatcher::unique_prefix`).
     /// Команды со слотами — никогда: «сорок» ещё может стать «сорок пять».
+    /// «Сменим тему» — тоже никогда: «новая тема для курсовой…» — это вопрос.
     pub fn instant(&self, text: &str, resolution: &Resolution) -> Option<String> {
         if let Resolution::Command { id, score, slots } = resolution
             && *score >= EXACT_SCORE
         {
-            return slots.is_empty().then(|| id.clone());
+            return (slots.is_empty() && id != BUILTIN_NEW_TOPIC).then(|| id.clone());
         }
         if self.prefix_min_ratio <= 0.0 {
             return None;
@@ -344,6 +358,7 @@ impl CommandResolver {
         self.matcher
             .unique_prefix(&command, self.prefix_min_ratio)
             .and_then(|i| self.ids.get(i).cloned())
+            .filter(|id| id != BUILTIN_NEW_TOPIC)
     }
 
     /// Текст без слов активации.
@@ -636,6 +651,11 @@ mod tests {
         assert_eq!(check("сделай"), None);
         assert_eq!(check("открой"), None);
         assert_eq!(check("включи"), None);
+        // «Сменим тему» — только по итогу фразы: «новая техника…» — вопрос.
+        assert_eq!(check("новая т"), None);
+        assert_eq!(check("давай о дру"), None);
+        assert_eq!(check("сменим тему"), None);
+        assert_eq!(id("сменим тему"), BUILTIN_NEW_TOPIC);
     }
 
     #[test]
@@ -800,6 +820,14 @@ mod tests {
         assert_eq!(id("джарвис как там задача"), BUILTIN_CLAUDE_STATUS);
         assert_eq!(id("отмени задачу клода"), BUILTIN_CLAUDE_CANCEL);
         assert_eq!(id("покажи задачу клода"), BUILTIN_CLAUDE_OPEN);
+    }
+
+    #[test]
+    fn new_topic_phrases_resolve() {
+        assert_eq!(id("джарвис сменим тему"), BUILTIN_NEW_TOPIC);
+        assert_eq!(id("новая тема"), BUILTIN_NEW_TOPIC);
+        assert_eq!(id("давай о другом"), BUILTIN_NEW_TOPIC);
+        assert_eq!(id("начнем сначала"), BUILTIN_NEW_TOPIC);
     }
 
     #[test]

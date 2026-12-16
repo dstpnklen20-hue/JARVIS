@@ -193,7 +193,8 @@ pub fn system_prompt() -> String {
          журнала, с датами в явном виде («Экзамен по сопромату — 25 декабря 2026 года»), а не \
          «послезавтра».\n\
          Действия: add — новый факт (importance: 1 мелочь, 2 обычное, 3 важное); update — известный \
-         факт изменился (id и новый текст); confirm — пользователь подтвердил факт с пометкой \
+         неподтверждённый факт изменился (id и новый текст; подтверждённый не меняй — если он \
+         устарел, добавь новый факт через add, пользователь решит сам); confirm — пользователь подтвердил факт с пометкой \
          «не подтверждено»; archive — неподтверждённый факт устарел или неверен (подтверждённые \
          не убирай: их убирает только пользователь). Ничего полезного — пустой список.\n\
          diary — 1–3 предложения от лица Джарвиса о главном за день, без мелочей. Если дневник \
@@ -577,7 +578,7 @@ mod tests {
         let block = m.prompt_block().unwrap();
         assert!(block.contains("(не подтверждено) Любит чай"), "{block}");
         assert!(block.contains("2026-12-08: Говорили о парах."), "{block}");
-        // Подтвердить, обновить подтверждённое (станет неподтверждённым), убрать.
+        // Подтвердить; подтверждённое «сон» не переписывает и не убирает.
         let second = Dream {
             ops: vec![
                 DreamOp::Confirm { id: tea },
@@ -585,24 +586,44 @@ mod tests {
                     id: 1,
                     text: "Пары по четвергам".into(),
                 },
+                DreamOp::Archive { id: 1 },
             ],
             diary: Some("Пары перенесли.".into()),
         };
         let stats = m.apply_dream(&second, date!(2026 - 12 - 08), now).unwrap();
-        assert_eq!((stats.confirmed, stats.updated), (1, 1));
-        assert!(!m.get(1).unwrap().confirmed);
+        assert_eq!((stats.confirmed, stats.updated, stats.archived), (1, 0, 0));
+        assert_eq!(stats.skipped.iter().filter(|s| s.contains("f1")).count(), 2);
+        assert_eq!(m.get(1).unwrap().text, "Пары по средам");
+        assert!(m.get(1).unwrap().confirmed);
         assert_eq!(m.diary_for(date!(2026 - 12 - 08)), Some("Пары перенесли."));
+        // Неподтверждённое «сон» переписывает и убирает.
         let third = Dream {
-            ops: vec![DreamOp::Archive { id: 1 }],
+            ops: vec![DreamOp::Add {
+                text: "Пары по четвергам".into(),
+                importance: 2,
+            }],
             diary: None,
         };
-        assert_eq!(
-            m.apply_dream(&third, date!(2026 - 12 - 08), now)
-                .unwrap()
-                .archived,
-            1
-        );
-        assert!(m.get(1).is_none());
+        m.apply_dream(&third, date!(2026 - 12 - 08), now).unwrap();
+        let thursday = m
+            .facts()
+            .iter()
+            .find(|f| f.text == "Пары по четвергам")
+            .unwrap()
+            .id;
+        let fourth = Dream {
+            ops: vec![
+                DreamOp::Update {
+                    id: thursday,
+                    text: "Пары по пятницам".into(),
+                },
+                DreamOp::Archive { id: thursday },
+            ],
+            diary: None,
+        };
+        let stats = m.apply_dream(&fourth, date!(2026 - 12 - 08), now).unwrap();
+        assert_eq!((stats.updated, stats.archived), (1, 1));
+        assert!(m.get(thursday).is_none());
     }
 
     #[test]

@@ -189,6 +189,16 @@ pub const CLAUDE_COMPOSING: Variants = Variants {
 };
 
 /// Выход из тихого режима.
+pub const NEW_TOPIC: Variants = Variants {
+    key: "new_topic",
+    common: &[
+        "Хорошо, начнём с чистого листа.",
+        "Сменим тему, сэр.",
+        "Как скажете. Новая тема.",
+    ],
+    rare: &["Считайте, что этого разговора не было, сэр."],
+};
+
 pub const BACK_ONLINE: Variants = Variants {
     key: "back_online",
     common: &[
@@ -203,7 +213,7 @@ pub const BACK_ONLINE: Variants = Variants {
 mod tests {
     use super::*;
 
-    const ALL: [&Variants; 13] = [
+    const ALL: [&Variants; 14] = [
         &TIMER_SET,
         &TIMER_FIRED,
         &TIMERS_NONE,
@@ -217,6 +227,7 @@ mod tests {
         &CLAUDE_STARTED,
         &CLAUDE_COMPOSING,
         &BACK_ONLINE,
+        &NEW_TOPIC,
     ];
 
     #[test]

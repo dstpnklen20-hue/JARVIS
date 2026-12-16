@@ -31,10 +31,10 @@ use jarvis_app::phrasing::{self, Phrasing};
 use jarvis_app::resolver::{
     BUILTIN_CLAUDE_CANCEL, BUILTIN_CLAUDE_OPEN, BUILTIN_CLAUDE_STATUS, BUILTIN_CLOSE_ANSWER,
     BUILTIN_DIALOG_OFF, BUILTIN_DIALOG_ON, BUILTIN_FORGET_PERMISSIONS, BUILTIN_MEMORY_FORGET,
-    BUILTIN_PLANNER_ADD, BUILTIN_QUIET_OFF, BUILTIN_QUIET_ON, BUILTIN_RELOAD_COMMANDS,
-    BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS,
-    CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT, hotword_phrases,
-    is_builtin, is_dialog_pair, is_quiet_pair, spoken_phrase,
+    BUILTIN_NEW_TOPIC, BUILTIN_PLANNER_ADD, BUILTIN_QUIET_OFF, BUILTIN_QUIET_ON,
+    BUILTIN_RELOAD_COMMANDS, BUILTIN_SLEEP, BUILTIN_STOP, BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET,
+    BUILTIN_TIMER_STATUS, CommandResolver, EXACT_SCORE, EarlyDecider, Resolution, TIMER_SLOT,
+    hotword_phrases, is_builtin, is_dialog_pair, is_quiet_pair, spoken_phrase,
 };
 use jarvis_app::selfcheck::{Issue, Report, ReportMode, StartupCheck};
 use jarvis_app::sleep::{self as dream_sleep, Dream, SleepState, Task as SleepTask};
@@ -242,6 +242,41 @@ impl Choice {
     }
 }
 
+/// Однословные переспросы после ответа нейросети — ей, хотя короче
+/// `llm.min_words`: «подробнее», «почему».
+/// Не «дальше» и не «продолжай»: это команды музыки (следующий трек, плей).
+const SHORT_FOLLOW_UPS: &[&str] = &[
+    "подробнее",
+    "поподробнее",
+    "почему",
+    "зачем",
+    "ещё",
+    "еще",
+    "например",
+    "серьезно",
+    "серьёзно",
+    "правда",
+    "точно",
+    "спасибо",
+    "объясни",
+    "уточни",
+];
+
+fn is_short_follow_up(text: &str) -> bool {
+    let word = text
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    SHORT_FOLLOW_UPS.contains(&word.as_str())
+}
+
+/// Сколько после ответа нейросети фраза без «Джарвис» ещё идёт ей (в окне
+/// продолжения и в режиме диалога): дольше — это уже не продолжение, а,
+/// скорее всего, чужая речь.
+const LLM_CONTINUE: Duration = Duration::from_secs(45);
+/// Не ответ на вопрос нейросети, а шум или слово-паразит.
+const NOT_A_REPLY: &[&str] = &["а", "ну", "э", "эм", "м", "о", "и"];
+
 /// Текущий ответ нейросети.
 struct AnswerTurn {
     generation: u64,
@@ -258,6 +293,8 @@ struct AnswerTurn {
     answer_started: bool,
     /// Нейросеть закончила (ответом или ошибкой).
     done: bool,
+    /// Ответ кончается вопросом — следующая короткая фраза будет ответом на него.
+    asks: bool,
     failure: Option<Failure>,
     commands: Vec<CommandRequest>,
     memory: Vec<MemoryRequest>,
@@ -531,7 +568,12 @@ pub struct Core {
     /// Номер вопроса: события старого ответа — в никуда.
     llm_generation: u64,
     /// Сразу после ответа нейросети фраза без «Джарвис» — тоже вопрос (до IDLE).
-    llm_follow_up: bool,
+    /// Когда договорён последний ответ нейросети: недавно — фразы без
+    /// «Джарвис» идут ей (см. `LLM_CONTINUE`).
+    llm_answered: Option<Instant>,
+    /// Последний ответ нейросети кончился вопросом, и с тех пор не было ни
+    /// команды, ни ответа на вопрос-разрешение.
+    llm_asked: bool,
     /// «Джарвис» прозвучал, первой фразы после него ещё не было.
     after_wake: bool,
     /// Идёт диктовка в заметку («запиши идею» → «Слушаю, сэр»).
@@ -724,7 +766,8 @@ impl Core {
             brain,
             answer: None,
             llm_generation: 0,
-            llm_follow_up: false,
+            llm_answered: None,
+            llm_asked: false,
             after_wake: false,
             dictation: None,
             last_utterance: None,
@@ -1192,6 +1235,8 @@ impl Core {
 
     fn command(&mut self, id: String, text: String, score: f32, slots: SlotValues, at: Instant) {
         self.early.clear();
+        // Команда — значит, вопрос нейросети уже не ждёт ответа.
+        self.llm_asked = false;
         self.last_activity = Instant::now();
         let heard = Heard {
             text,
@@ -1252,6 +1297,30 @@ impl Core {
             // Молча, как выполненная команда: дальше — ожидание следующей.
             self.apply(Event::Question);
             self.apply(Event::ActionFinished { reply: None });
+            return;
+        }
+        if id == BUILTIN_NEW_TOPIC {
+            // Безвредная встроенная — без вопроса. Долгая память не трогается.
+            tracing::info!(
+                had_brain = self.brain.is_some(),
+                "новая тема — разговор забыт"
+            );
+            if let Some(brain) = &self.brain {
+                brain.forget();
+            }
+            // Следующий вопрос — уже на новую тему, можно без «Джарвис».
+            self.llm_answered = Some(Instant::now());
+            self.llm_asked = false;
+            self.apply(Event::Question);
+            let text = self.phrasing.say(&phrasing::NEW_TOPIC, &[]);
+            self.say_or(Some(Reply::Done), &text);
+            self.apply(Event::ActionFinished { reply: None });
+            let approval = Approval {
+                heard,
+                note: PermissionNote::Builtin,
+                answered_by: None,
+            };
+            self.write_journal(&approval, &id, "ok", None);
             return;
         }
         if id == BUILTIN_TIMER_SET || id == BUILTIN_TIMER_STATUS || id == BUILTIN_TIMER_CANCEL {
@@ -1386,6 +1455,7 @@ impl Core {
     }
 
     fn answer(&mut self, answer: Answer, source: AnswerSource) {
+        self.llm_asked = false;
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -2674,17 +2744,34 @@ impl Core {
 
     // ---------- нейросеть ----------
 
-    /// Отдать ли фразу нейросети: она включена, фраза прозвучала после
-    /// «Джарвис» (или сразу после её ответа) и в ней достаточно слов.
+    /// Отдать ли фразу нейросети: она включена и фраза прозвучала после
+    /// «Джарвис» (не короче `min_words`) или после её ответа — в окне
+    /// продолжения или в режиме диалога. После ответа хватает и одного слова,
+    /// если нейросеть сама спросила («В каком городе?» — «Казань») или это
+    /// короткий переспрос («подробнее», «почему»).
     fn wants_llm(&self, text: &str) -> bool {
-        let after_wake = matches!(self.state, State::Listening { .. })
-            || (self.llm_follow_up && matches!(self.state, State::FollowUp { .. }));
-        let words = self.resolver.strip_wake(text).split_whitespace().count();
-        self.brain.is_some() && after_wake && words >= self.config.llm.min_words as usize
+        if self.brain.is_none() {
+            return false;
+        }
+        let stripped = self.resolver.strip_wake(text);
+        let words = stripped.split_whitespace().count();
+        let enough = words >= self.config.llm.min_words as usize;
+        let continues = self
+            .llm_answered
+            .is_some_and(|at| at.elapsed() < LLM_CONTINUE);
+        match self.state {
+            State::Listening { .. } => enough,
+            State::FollowUp { .. } | State::Conversation { .. } if continues => {
+                let reply = self.llm_asked && !NOT_A_REPLY.contains(&stripped.trim());
+                enough || (words == 1 && (reply || is_short_follow_up(&stripped)))
+            }
+            _ => false,
+        }
     }
 
     fn ask_llm(&mut self, text: &str, now: Instant) {
         self.last_activity = now;
+        self.llm_asked = false;
         let question = self.resolver.strip_wake(text);
         let Some(brain) = &self.brain else {
             return;
@@ -2718,6 +2805,7 @@ impl Core {
             cue_played: false,
             text_arrived: false,
             answer_started: false,
+            asks: false,
             done: false,
             failure: None,
             commands: Vec::new(),
@@ -2751,6 +2839,7 @@ impl Core {
             BrainEvent::Text { generation, text } if current(generation, &self.answer) => {
                 if let Some(answer) = self.answer.as_mut() {
                     answer.text_arrived = true;
+                    answer.asks = text.trim_end().ends_with('?');
                 }
                 if let Some(question) = self.answer.as_ref().map(|a| a.question.clone()) {
                     self.show_answer_text(&question, &text, AnswerStatus::Answering);
@@ -3083,7 +3172,8 @@ impl Core {
         }
         self.close_answer_text_later();
         if answer.failure.is_none() {
-            self.llm_follow_up = true;
+            self.llm_answered = Some(Instant::now());
+            self.llm_asked = answer.asks;
             self.llm_commands.extend(answer.commands);
             self.planner_queue.extend(answer.planner);
         }
@@ -4179,7 +4269,8 @@ impl Core {
             }
         }
         if matches!(self.state, State::Idle | State::Paused) {
-            self.llm_follow_up = false;
+            self.llm_answered = None;
+            self.llm_asked = false;
         }
         // Режим диалога кончился (выход, тайм-аут, стоп, пауза) — забыть его.
         if matches!(self.state, State::Idle | State::Paused) && self.timings.dialog.is_some() {
@@ -4410,6 +4501,16 @@ mod tests {
     use super::*;
     use jarvis_core::commands::MediaOp;
     use std::path::PathBuf;
+
+    #[test]
+    fn short_follow_ups_are_recognised() {
+        for word in ["подробнее", "Почему?", " ещё ", "спасибо"] {
+            assert!(is_short_follow_up(word), "{word}");
+        }
+        for word in ["казань", "ну", "а", "подробнее пожалуйста"] {
+            assert!(!is_short_follow_up(word), "{word}");
+        }
+    }
 
     #[test]
     fn forget_question_starts_lowercase_except_abbreviations() {
