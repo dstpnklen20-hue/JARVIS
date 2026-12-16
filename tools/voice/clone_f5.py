@@ -119,11 +119,13 @@ def main() -> None:
         "--ref", choices=["ref_short", "ref_long", "ref_dry", "ref_clean", "ref_question", "all"], default="all"
     )
     parser.add_argument("--out", default="f5v2", help="папка в out/ для дублей")
+    parser.add_argument("--only", default="", help="только фразы, чей id начинается так (r5_s_)")
     parser.add_argument(
         "--speed", type=float, default=SPEED, help="темп; ниже 1 — модель отводит на фразу больше времени"
     )
     args = parser.parse_args()
     phrases = {args.id: args.text} if args.text else PHRASES
+    phrases = {k: v for k, v in phrases.items() if k.startswith(args.only)}
     out_root = OUT / args.out
 
     stress = Stresser()

@@ -691,6 +691,14 @@
           <input class="field" type="text" id="set-city" placeholder="не задан" maxlength="60" spellcheck="false">
         </div>
         <div class="row">
+          <label>Tik Tak<small>расписание и «добавить задачу» — только после вашего «да»; задачи уходят в нейросеть вместе с разговором; нужен Node.js</small></label>
+          <span class="switch"><input type="checkbox" id="set-tiktak"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Коннектор Tik Tak<small>полный путь к tiktak-mcp.mjs; вход в аккаунт — его командой login</small></label>
+          <input class="field" type="text" id="set-tiktak-connector" placeholder="F:\…\tiktak-mcp.mjs" spellcheck="false">
+        </div>
+        <div class="row">
           <label>Сервер нейросети<small>посредник, адрес https://…; пусто — напрямую в Anthropic</small></label>
           <input class="field" type="text" id="set-server" placeholder="напрямую в Anthropic" spellcheck="false">
         </div>
@@ -1294,6 +1302,8 @@ function fillSettings(s) {
   $("set-share-window").checked = s.share_window;
   $("set-search").checked = s.search;
   $("set-city").value = s.city;
+  $("set-tiktak").checked = s.tiktak;
+  $("set-tiktak-connector").value = s.tiktak_connector;
   $("search-key-status").textContent = s.has_search_key
     ? "Tavily, задан — хранится в Windows"
     : "Tavily, не задан — новости и поиск без него не работают";
@@ -1332,6 +1342,8 @@ $("save").addEventListener("click", () => send({
   share_window: $("set-share-window").checked,
   search: $("set-search").checked,
   city: $("set-city").value.trim(),
+  tiktak: $("set-tiktak").checked,
+  tiktak_connector: $("set-tiktak-connector").value.trim(),
   model: $("set-model").value,
   backup_model: $("set-backup").value,
   server: $("set-server").value.trim(),
@@ -1408,6 +1420,8 @@ if (native) {
       share_window: false,
       search: false,
       city: "",
+      tiktak: false,
+      tiktak_connector: "F:\\Tik Tak app\\mcp\\dist\\tiktak-mcp.mjs",
       models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
       model: "claude-sonnet-5",
       backups: [{ value: "", label: "Нет" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],

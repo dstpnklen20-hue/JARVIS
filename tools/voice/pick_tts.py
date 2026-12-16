@@ -34,6 +34,22 @@ BEST = OUT / f"{TTS.name}_best"
 # Только фразы с этим началом id (новый раунд): прежние итоги не трогаются,
 # отчёт — в отдельный файл.
 ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
+# Сколько лучших дублей сохранить: второй и дальше — <id>~2.wav (выбор на слух).
+TOP = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+# Громче этого (дБ от пика) последние 50 мс — слово срезано.
+END_DB = -30.0
+
+
+def end_db(x: np.ndarray, rate: int = 16_000) -> float:
+    """Громкость последних 50 мс звука (без тишины в конце) относительно пика."""
+    nz = np.flatnonzero(np.abs(x) > 1e-4)
+    if len(nz) == 0:
+        return -100.0
+    x = x[: nz[-1] + 1]
+    win = max(1, int(0.02 * rate))
+    peak = float(np.sqrt(np.convolve(x**2, np.ones(win) / win, "valid")).max()) if len(x) > win else 1.0
+    tail = float(np.sqrt((x[-int(0.05 * rate) :] ** 2).mean()))
+    return 20 * np.log10(tail / (peak or 1.0) + 1e-9)
 MIN_WORDS = 0.8
 
 
@@ -47,7 +63,7 @@ def main() -> None:
     ref_emb = q.embed(load(ref_path))
 
     BEST.mkdir(parents=True, exist_ok=True)
-    rows, by_ref = [], defaultdict(list)
+    rows, by_ref, extra_files = [], defaultdict(list), []
     for phrase_dir in sorted(p for p in TTS.iterdir() if p.is_dir() and p.name.startswith(ONLY)):
         text = (phrase_dir / "text.txt").read_text(encoding="utf-8")
         expected = words(text)
@@ -66,17 +82,26 @@ def main() -> None:
                 "sig": sig,
                 "ovr": ovr,
                 "rise": pitch_rise(x) if text.rstrip().endswith("?") else 0.0,
+                "end_db": end_db(x),
             }
             takes.append(take)
             by_ref[take["ref"]].append(take)
         best_words = max(t["words"] for t in takes)
         intact = [t for t in takes if t["words"] >= max(best_words - 0.05, MIN_WORDS)] or takes
+        # Конец не срезан: модель не уложилась в отведённое время — последние 50 мс
+        # речи громкие (раунд 5: «в конце обрывается»). Такие — только если других нет.
+        intact = [t for t in intact if t["end_db"] < END_DB] or intact
         # Вопрос — подъём тона к концу (раунд 1: «мало выражена вопросительная интонация»).
-        chosen = max(
+        ranked = sorted(
             intact,
             key=lambda t: t["timbre"] + 0.15 * t["ovr"] + 0.1 * float(np.clip(t["rise"] / 4, -1, 1)),
+            reverse=True,
         )
+        chosen = ranked[0]
         finalize(chosen["path"], BEST / f"{phrase_dir.name}.wav")
+        for i, alt in enumerate(ranked[1:TOP], 2):
+            finalize(alt["path"], BEST / f"{phrase_dir.name}~{i}.wav")
+            extra_files.append(BEST / f"{phrase_dir.name}~{i}.wav")
         rows.append(
             {
                 "id": phrase_dir.name,
@@ -99,6 +124,8 @@ def main() -> None:
     target = meter.integrated_loudness(sf.read(ref_path, dtype="float32")[0])
     for r in rows:
         polish(BEST / f"{r['id']}.wav", target)
+    for path in extra_files:
+        polish(path, target)
     suffix = f"_{ONLY.rstrip('_')}" if ONLY else ""
     with open(OUT / f"{TTS.name}_report{suffix}.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter=";")

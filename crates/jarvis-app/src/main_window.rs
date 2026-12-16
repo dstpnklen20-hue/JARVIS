@@ -726,7 +726,7 @@ mod tests {
     fn form_messages_reach_forms_without_type_field() {
         // Формы запрещают лишние поля: тег сообщения не должен в них попасть.
         let msg: PageMsg = serde_json::from_str(
-            r#"{"type":"settings","mic":"default","pack":"jarvis","tts":"dmitri","volume":100,"llm":true,"show_window":true,"follow_up_secs":12,"emergency_stop":"Ctrl+Alt+F12","dry_run":false,"greet":true,"startup_report":"always","share_window":false,"model":"claude-sonnet-5-5","backup_model":"","server":"","openai_server":"","price_factor":1,"rub_per_usd":95,"daily_limit":0,"voice_check":true,"threshold":"auto","search":false,"city":""}"#,
+            r#"{"type":"settings","mic":"default","pack":"jarvis","tts":"dmitri","volume":100,"llm":true,"show_window":true,"follow_up_secs":12,"emergency_stop":"Ctrl+Alt+F12","dry_run":false,"greet":true,"startup_report":"always","share_window":false,"model":"claude-sonnet-5-5","backup_model":"","server":"","openai_server":"","price_factor":1,"rub_per_usd":95,"daily_limit":0,"voice_check":true,"threshold":"auto","search":false,"city":"","tiktak":false,"tiktak_connector":""}"#,
         )
         .unwrap();
         let PageMsg::Settings(values) = msg else {

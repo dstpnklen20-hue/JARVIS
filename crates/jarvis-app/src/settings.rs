@@ -62,6 +62,10 @@ pub struct SettingsForm {
     pub search: bool,
     /// Город для погоды (`[search] city`); пусто — спросить.
     pub city: String,
+    /// Планировщик Tik Tak для нейросети (`[tiktak] enabled`).
+    pub tiktak: bool,
+    /// Путь к коннектору Tik Tak (`[tiktak] connector`).
+    pub tiktak_connector: String,
 }
 
 /// Самопроверка при запуске: варианты для окна.
@@ -248,6 +252,8 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
         "threshold": threshold_text(&config.speaker.threshold),
         "search": config.search.enabled,
         "city": config.search.city,
+        "tiktak": config.tiktak.enabled,
+        "tiktak_connector": tiktak_connector(root, config),
     }})
 }
 
@@ -517,7 +523,34 @@ fn apply(
         set(&mut doc, "search", "city", city.as_str().into())?;
         changed.push("город для погоды");
     }
+    let connector = form.tiktak_connector.trim().trim_matches('"');
+    if connector != config.tiktak.connector.to_string_lossy() {
+        set(&mut doc, "tiktak", "connector", connector.into())?;
+        changed.push("коннектор Tik Tak");
+    }
+    if form.tiktak != config.tiktak.enabled {
+        set(&mut doc, "tiktak", "enabled", form.tiktak.into())?;
+        changed.push("Tik Tak");
+    }
     Ok((doc.to_string(), changed))
+}
+
+/// Коннектор Tik Tak для окна: из настроек, а если не задан — найденный рядом
+/// с папкой Джарвиса (`..\Tik Tak app\mcp\dist\tiktak-mcp.mjs`), иначе пусто.
+fn tiktak_connector(root: &Path, config: &Config) -> String {
+    if !config.tiktak.connector.as_os_str().is_empty() {
+        return config.tiktak.connector.to_string_lossy().into_owned();
+    }
+    root.parent()
+        .map(|p| {
+            p.join("Tik Tak app")
+                .join("mcp")
+                .join("dist")
+                .join("tiktak-mcp.mjs")
+        })
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Записать значение; комментарий справа от старого значения сохраняется.
@@ -631,6 +664,8 @@ mod tests {
             threshold: threshold_text(&config.speaker.threshold),
             search: config.search.enabled,
             city: config.search.city.clone(),
+            tiktak: config.tiktak.enabled,
+            tiktak_connector: config.tiktak.connector.to_string_lossy().into_owned(),
         }
     }
 
@@ -773,6 +808,23 @@ mod tests {
         assert!(new.search.enabled);
         assert_eq!(new.search.city, "Нижний Новгород");
         // Тот же город другими пробелами — не изменение.
+        assert!(apply(&text, &new, &f).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn tiktak_is_written_and_checked() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.tiktak = true;
+        f.tiktak_connector = r#" "F:\Tik Tak app\mcp\dist\tiktak-mcp.mjs" "#.into();
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(changed, ["коннектор Tik Tak", "Tik Tak"]);
+        let new = config(&text);
+        assert!(new.tiktak.enabled);
+        assert_eq!(
+            new.tiktak.connector,
+            std::path::PathBuf::from(r"F:\Tik Tak app\mcp\dist\tiktak-mcp.mjs")
+        );
         assert!(apply(&text, &new, &f).unwrap().1.is_empty());
     }
 

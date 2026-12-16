@@ -1122,6 +1122,29 @@ mod tests {
     }
 
     #[test]
+    fn tiktak_is_off_by_default_and_connector_is_checked() {
+        let config = load(None).unwrap();
+        assert!(!config.tiktak.enabled);
+        assert!(
+            load(Some(
+                "[tiktak]\nconnector = 'F:\\x\\tiktak-mcp.mjs'\nenabled = true\n"
+            ))
+            .is_ok()
+        );
+        for text in [
+            "[tiktak]\nenabled = true\n",
+            "[tiktak]\nenabled = true\nconnector = 'tiktak-mcp.mjs'\n",
+            "[tiktak]\nenabled = true\nconnector = 'F:\\x\\run.exe'\n",
+        ] {
+            let err = load(Some(text)).unwrap_err();
+            assert!(
+                crate::error_chain(&err).contains("tiktak.connector"),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn search_is_off_by_default_and_city_is_checked() {
         let config = load(None).unwrap();
         assert!(
