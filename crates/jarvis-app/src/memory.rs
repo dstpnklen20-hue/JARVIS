@@ -855,6 +855,10 @@ pub struct Exchange {
 struct DayFile {
     #[serde(default)]
     exchanges: Vec<Exchange>,
+    /// Обмены до этой метки не показывать нейросети в «сегодня ранее»: после
+    /// них пользователь велел что-то забыть из памяти, а в журнале оно осталось.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hidden_until: Option<String>,
 }
 
 /// Журнал разговоров по дням (для «сна»).
@@ -896,6 +900,38 @@ impl DayLog {
         let mut day: DayFile = read_doc(&path)?;
         day.exchanges.push(exchange);
         write_doc(&path, &day, self.encrypt)
+    }
+
+    /// Скрыть от нейросети («сегодня ранее») всё, что сказано сегодня до
+    /// `now` (после «забудь» — иначе забытое вернулось бы из журнала).
+    /// Сам журнал не меняется: его ещё разберёт «сон».
+    pub fn hide_until(&self, now: OffsetDateTime) -> Result<(), MemoryError> {
+        let Some(path) = self.path(now.date()) else {
+            return Ok(());
+        };
+        let mut day: DayFile = read_doc(&path)?;
+        if day.exchanges.is_empty() {
+            return Ok(());
+        }
+        day.hidden_until = Some(stamp(now));
+        write_doc(&path, &day, self.encrypt)
+    }
+
+    /// Обмены дня, которые можно показать нейросети: после метки
+    /// [`Self::hide_until`].
+    pub fn read_visible(&self, day: time::Date) -> Result<Vec<Exchange>, MemoryError> {
+        let Some(path) = self.path(day) else {
+            return Ok(Vec::new());
+        };
+        let file: DayFile = read_doc(&path)?;
+        Ok(match file.hidden_until {
+            Some(until) => file
+                .exchanges
+                .into_iter()
+                .filter(|e| e.time.as_str() > until.as_str())
+                .collect(),
+            None => file.exchanges,
+        })
     }
 
     /// Дни, за которые есть журнал (по возрастанию).
@@ -1371,5 +1407,33 @@ mod tests {
         assert_eq!(longest_digit_run("в 10:00 по средам"), 2);
         assert_eq!(longest_digit_run("+7 912 345-67-89"), 11);
         assert_eq!(longest_digit_run("12 - 34"), 2);
+    }
+
+    #[test]
+    fn hidden_part_of_day_is_not_visible_but_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DayLog::open(dir.path(), true);
+        let at = |h: u8| {
+            time::macros::datetime!(2026-12-16 0:00 +3)
+                .replace_hour(h)
+                .unwrap()
+        };
+        let ex = |h: u8, q: &str| Exchange {
+            time: stamp(at(h)),
+            question: q.into(),
+            answer: "ответ".into(),
+            tools: Vec::new(),
+        };
+        // Пустой день — скрывать нечего, файла нет.
+        log.hide_until(at(9)).unwrap();
+        assert!(log.read(at(9).date()).unwrap().is_empty());
+        log.append(at(10), ex(10, "код домофона")).unwrap();
+        log.hide_until(at(11)).unwrap();
+        log.append(at(12), ex(12, "погода")).unwrap();
+        let visible = log.read_visible(at(12).date()).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].question, "погода");
+        // Для «сна» журнал целый.
+        assert_eq!(log.read(at(12).date()).unwrap().len(), 2);
     }
 }

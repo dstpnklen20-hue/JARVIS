@@ -92,11 +92,18 @@ pub fn request_body(settings: &ClaudeSettings, request: &Request<'_>) -> Value {
         // Порядок для кэша: инструменты → подсказка → сообщения; метка на
         // подсказке кэширует и инструменты.
         "system": [{"type": "text", "text": request.system, "cache_control": {"type": "ephemeral"}}],
-        "messages": request.messages,
+        "messages": with_history_cache(request.messages),
         "output_config": {"effort": settings.effort},
     });
     if !request.tools.is_empty() {
-        body["tools"] = Value::Array(request.tools.to_vec());
+        // Своя метка на последнем инструменте: подсказка меняется от разговора
+        // к разговору («сегодня ранее»), а инструменты — нет; без метки их кэш
+        // терялся бы вместе с подсказкой.
+        let mut tools = request.tools.to_vec();
+        if let Some(last) = tools.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+        body["tools"] = Value::Array(tools);
     }
     if settings.thinking == "between_tools" {
         body["thinking"] = json!({"type": "between_tools"});
@@ -105,6 +112,35 @@ pub fn request_body(settings: &ClaudeSettings, request: &Request<'_>) -> Value {
         body["fallbacks"] = json!("default");
     }
     body
+}
+
+/// Вторая метка кэша — на последнем блоке последнего сообщения: следующий
+/// вопрос разговора прочтёт всю историю из кэша, а не заново. Только когда
+/// история уже есть (больше одного сообщения): разовый запрос («сон», первый
+/// вопрос) записью в кэш лишь подорожал бы. Метка — в копии: в историю
+/// разговора она не попадает (больше четырёх меток API не примет).
+fn with_history_cache(messages: &[Value]) -> Vec<Value> {
+    let mut messages = messages.to_vec();
+    if messages.len() < 2 {
+        return messages;
+    }
+    let Some(last) = messages.last_mut() else {
+        return messages;
+    };
+    if last["role"] != "user" {
+        return messages;
+    }
+    if let Some(text) = last["content"].as_str() {
+        last["content"] = json!([{"type": "text", "text": text}]);
+    }
+    if let Some(block) = last["content"]
+        .as_array_mut()
+        .and_then(|blocks| blocks.last_mut())
+        && matches!(block["type"].as_str(), Some("text" | "tool_result"))
+    {
+        block["cache_control"] = json!({"type": "ephemeral"});
+    }
+    messages
 }
 
 impl LanguageModel for ClaudeClient {
@@ -241,6 +277,8 @@ mod tests {
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["fallbacks"], "default");
         assert_eq!(body["tools"][0]["name"], "run_command");
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert!(tools[0].get("cache_control").is_none());
         // Адаптивные раздумья — по умолчанию, поле не шлём.
         assert!(body.get("thinking").is_none());
         let off = request_body(
@@ -258,6 +296,54 @@ mod tests {
         assert_eq!(off["thinking"]["type"], "between_tools");
         assert!(off.get("fallbacks").is_none());
         assert!(off.get("tools").is_none());
+        // Один вопрос — без метки на сообщении.
+        assert!(off["messages"][0].get("cache_control").is_none());
+        assert_eq!(off["messages"][0]["content"], "привет");
+    }
+
+    #[test]
+    fn history_gets_cache_mark_on_last_user_block_only_in_request() {
+        let messages = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "вопрос"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "ответ"}]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "[Сейчас вторник]"},
+                {"type": "text", "text": "а подробнее?"}
+            ]}),
+        ];
+        let body = request_body(
+            &settings(),
+            &Request {
+                system: "x",
+                tools: &[],
+                messages: &messages,
+            },
+        );
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent[2]["content"][1]["cache_control"]["type"], "ephemeral");
+        assert!(sent[2]["content"][0].get("cache_control").is_none());
+        assert!(sent[0]["content"][0].get("cache_control").is_none());
+        // В самой истории метки нет.
+        assert!(messages[2]["content"][1].get("cache_control").is_none());
+        // Строка вместо блоков — становится блоком с меткой.
+        let plain = vec![
+            json!({"role": "user", "content": "раз"}),
+            json!({"role": "assistant", "content": "два"}),
+            json!({"role": "user", "content": "три"}),
+        ];
+        let body = request_body(
+            &settings(),
+            &Request {
+                system: "x",
+                tools: &[],
+                messages: &plain,
+            },
+        );
+        assert_eq!(body["messages"][2]["content"][0]["text"], "три");
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 
     #[test]

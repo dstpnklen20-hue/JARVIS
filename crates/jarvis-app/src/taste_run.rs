@@ -56,7 +56,7 @@ pub fn run(
     let registry = Registry::load(&resolve(root, &config.paths.commands));
     let setup = Setup {
         // Без долгой памяти: факты личные и не уходят разным компаниям.
-        system: system_prompt(&today(), None),
+        system: system_prompt(&today(), None, None),
         tools: tool_list(
             &tool_commands(&registry),
             config.memory.enabled,

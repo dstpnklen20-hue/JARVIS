@@ -32,6 +32,7 @@ use jarvis_llm::tools::{
 use jarvis_llm::{AssistantTurn, LanguageModel, LlmError, Request, ToolCall, persona};
 use serde_json::Value;
 
+use crate::day_context;
 use crate::lookup::tiktak::{self, PlannerRequest};
 use crate::lookup::{LOOKUP_DEADLINE, LookupRecord, Lookups, run_cancellable};
 use crate::memory::{DayLog, Exchange};
@@ -116,6 +117,8 @@ enum BrainRequest {
     Outcome(ToolOutcome),
     Commands(Vec<ToolCommand>),
     Forget,
+    /// Из памяти что-то забыто — скрыть сегодняшний журнал до этого момента.
+    HideDayLog,
     /// Блок долгой памяти для подсказки (с начала следующего разговора).
     Memory(Option<String>),
     /// Расход стороннего запроса («сон») — в общий учёт.
@@ -193,6 +196,12 @@ impl Brain {
         let _ = self.requests.send(BrainRequest::Forget);
     }
 
+    /// Из долгой памяти что-то забыто: сказанное сегодня до этого момента
+    /// больше не входит в «сегодня ранее» (и после перезапуска).
+    pub fn hide_day_log(&self) {
+        let _ = self.requests.send(BrainRequest::HideDayLog);
+    }
+
     /// Новый блок долгой памяти (`None` — фактов нет).
     pub fn set_memory(&self, block: Option<String>) {
         let _ = self.requests.send(BrainRequest::Memory(block));
@@ -223,11 +232,29 @@ pub fn tool_list(
     tools
 }
 
-/// Подсказка разговора: характер и, если есть, долгая память.
-pub fn system_prompt(date: &str, memory: Option<&str>) -> String {
-    match memory {
-        Some(block) => format!("{}\n\n{block}", persona(date)),
-        None => persona(date),
+/// Подсказка разговора: характер и, если есть, долгая память и прошлые
+/// разговоры сегодняшнего дня ([`crate::day_context::today_block`]).
+pub fn system_prompt(date: &str, memory: Option<&str>, today: Option<&str>) -> String {
+    let mut text = persona(date);
+    for block in [memory, today].into_iter().flatten() {
+        text.push_str("\n\n");
+        text.push_str(block);
+    }
+    text
+}
+
+/// Блок «Сегодня ранее» из журнала дня; журнал не читается — без блока.
+fn today_from_log(day_log: &DayLog, skip: &[day_context::Skip]) -> Option<String> {
+    let now = local_now();
+    match day_log.read_visible(now.date()) {
+        Ok(exchanges) => day_context::today_block(&exchanges, skip),
+        Err(e) => {
+            tracing::warn!(
+                error = %jarvis_core::error_chain(&e),
+                "журнал дня не прочитан — без «сегодня ранее»"
+            );
+            None
+        }
     }
 }
 
@@ -353,6 +380,10 @@ fn worker(
     let mut tools = tool_list(&commands, memory_tool, planner_tool, lookups.as_deref());
     // Подсказка фиксируется на весь разговор (дата — при его начале).
     let mut system = String::new();
+    // Когда начат текущий разговор (метка журнала) и какие разговоры забыты
+    // по «сменим тему» — их нет в «сегодня ранее».
+    let mut conversation_from: Option<String> = None;
+    let mut forgotten: Vec<day_context::Skip> = Vec::new();
     while let Ok(request) = rx.recv() {
         match request {
             BrainRequest::Outcome(outcome) => conversation.record_outcome(outcome),
@@ -361,7 +392,20 @@ fn worker(
                 tools = tool_list(&commands, memory_tool, planner_tool, lookups.as_deref());
                 conversation.reset();
             }
-            BrainRequest::Forget => conversation.reset(),
+            BrainRequest::Forget => {
+                conversation.reset();
+                if let Some(from) = conversation_from.take() {
+                    forgotten.push((from, stamp(local_now())));
+                }
+            }
+            BrainRequest::HideDayLog => {
+                if let Err(e) = day_log.hide_until(local_now()) {
+                    tracing::warn!(
+                        error = %jarvis_core::error_chain(&e),
+                        "журнал дня не скрыт после «забудь»"
+                    );
+                }
+            }
             BrainRequest::Memory(block) => memory_block = block,
             BrainRequest::Spend { model, usage } => {
                 if let Some(ledger) = ledger.as_mut()
@@ -403,7 +447,14 @@ fn worker(
                     conversation.reset();
                 }
                 if conversation.is_new() {
-                    system = system_prompt(&today(), memory_block.as_deref());
+                    // Новый день — забытое вчера уже не в журнале сегодняшнего.
+                    let day = crate::spend::day_prefix(local_now().date());
+                    forgotten.retain(|(_, to)| to.starts_with(&day));
+                    let today_block = today_from_log(&day_log, &forgotten);
+                    tracing::info!(today = today_block.is_some(), "новый разговор");
+                    system =
+                        system_prompt(&today(), memory_block.as_deref(), today_block.as_deref());
+                    conversation_from = Some(stamp(local_now()));
                 }
                 if model.is_none() {
                     match factory() {
@@ -1086,6 +1137,16 @@ pub fn question_context(now: time::OffsetDateTime, window: Option<(&str, &str)>)
     text
 }
 
+/// Служебные сведения вопроса + недавние голосовые команды:
+/// «[Сейчас …. Недавние голосовые команды: 14:02 «сделай громче» — выполнено.]».
+pub fn with_recent_commands(context: String, recent: &[String]) -> String {
+    if recent.is_empty() {
+        return context;
+    }
+    let body = context.strip_suffix(']').unwrap_or(&context);
+    format!("{body} Недавние голосовые команды: {}.]", recent.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1284,6 +1345,54 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn earlier_talk_of_today_enters_new_conversation_except_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        // Около полуночи запись ушла бы во вчерашний файл — переждать.
+        if (local_now() - time::Duration::seconds(2)).date()
+            != (local_now() + time::Duration::seconds(5)).date()
+        {
+            std::thread::sleep(Duration::from_secs(8));
+        }
+        let earlier = local_now() - time::Duration::seconds(2);
+        let day_log = DayLog::open(dir.path(), false);
+        day_log
+            .append(
+                earlier,
+                Exchange {
+                    time: stamp(earlier),
+                    question: "какая погода в Казани".into(),
+                    answer: "Солнечно, сэр.".into(),
+                    tools: Vec::new(),
+                },
+            )
+            .unwrap();
+        let mut opts = options();
+        opts.day_log = DayLog::open(dir.path(), false);
+        let (brain, rx, probe) = spawn_with(
+            vec![
+                Ok(turn("Красная планета.", &[])),
+                Ok(turn("Ещё про Марс.", &[])),
+                Ok(turn("Квазар — ядро галактики.", &[])),
+            ],
+            opts,
+        );
+        brain.ask(1, "расскажи про Марс".into(), None);
+        let _ = memory_done(&rx);
+        let systems = probe.systems.lock().unwrap().clone();
+        assert!(systems[0].contains("Сегодня ранее"), "{}", systems[0]);
+        assert!(systems[0].contains("«какая погода в Казани» — ты: «Солнечно, сэр.»"));
+        brain.ask(2, "а спутники".into(), None);
+        let _ = memory_done(&rx);
+        // «Сменим тему» — разговор про Марс не попадает в «сегодня ранее».
+        brain.forget();
+        brain.ask(3, "что такое квазар".into(), None);
+        let _ = memory_done(&rx);
+        let systems = probe.systems.lock().unwrap().clone();
+        assert!(systems[2].contains("Казани"), "{}", systems[2]);
+        assert!(!systems[2].contains("Марс"), "{}", systems[2]);
     }
 
     #[test]
@@ -2027,6 +2136,18 @@ mod tests {
         assert_eq!(question_context(t, Some(("Джарвис", "jarvis.exe"))), plain);
         assert_eq!(question_context(t, Some(("  ", "explorer.exe"))), plain);
         let long = "а\nб".to_owned() + &"х".repeat(500);
+        assert_eq!(with_recent_commands(plain.to_owned(), &[]), plain);
+        let with = with_recent_commands(
+            plain.to_owned(),
+            &[
+                "14:02 «сделай громче» — выполнено".into(),
+                "14:05 «открой ютуб» — не удалось".into(),
+            ],
+        );
+        assert!(with.starts_with(plain.trim_end_matches(']')));
+        assert!(with.ends_with(
+            " Недавние голосовые команды: 14:02 «сделай громче» — выполнено; 14:05 «открой ютуб» — не удалось.]"
+        ), "{with}");
         let text = question_context(t, Some((&long, "")));
         assert!(text.contains("«аб"), "{text}");
         assert!(!text.contains('\n'));

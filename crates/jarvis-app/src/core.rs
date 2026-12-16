@@ -23,6 +23,7 @@ use jarvis_app::brain::{
 use jarvis_app::claude_task::{
     self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
 };
+use jarvis_app::day_context::RecentCommands;
 use jarvis_app::lookup::tiktak::{self, PlannerRequest};
 use jarvis_app::memory::{DayLog, Memory};
 use jarvis_app::mic_watch::{MicWatch, SpeakState};
@@ -611,6 +612,8 @@ pub struct Core {
     /// Номер вызова команды нейросети, которая сейчас выполняется: её итог
     /// (из журнала) уходит нейросети.
     llm_tool: RefCell<Option<String>>,
+    /// Голосовые команды последних минут — в сведения вопроса нейросети.
+    recent_commands: RefCell<RecentCommands>,
     /// Окно с вопросом и ответом (`llm.show_window`) и когда его закрыть.
     text_window: Option<AnswerWindow>,
     text_window_close_at: Option<Instant>,
@@ -786,6 +789,7 @@ impl Core {
             llm_today: None,
             limit_warned: None,
             llm_tool: RefCell::new(None),
+            recent_commands: RefCell::new(RecentCommands::default()),
             text_window: None,
             text_window_close_at: None,
             claude: None,
@@ -1308,6 +1312,7 @@ impl Core {
             if let Some(brain) = &self.brain {
                 brain.forget();
             }
+            self.recent_commands.borrow_mut().clear();
             // Следующий вопрос — уже на новую тему, можно без «Джарвис».
             self.llm_answered = Some(Instant::now());
             self.llm_asked = false;
@@ -2785,9 +2790,12 @@ impl Core {
         } else {
             None
         };
-        let context = jarvis_app::brain::question_context(
-            jarvis_app::brain::local_now(),
-            window.as_ref().map(|w| (w.title.as_str(), w.exe.as_str())),
+        let context = jarvis_app::brain::with_recent_commands(
+            jarvis_app::brain::question_context(
+                jarvis_app::brain::local_now(),
+                window.as_ref().map(|w| (w.title.as_str(), w.exe.as_str())),
+            ),
+            &self.recent_commands.borrow().lines(now),
         );
         tracing::info!(%question, window = window.is_some(), "вопрос нейросети");
         brain.ask(generation, question.clone(), Some(context));
@@ -3460,6 +3468,7 @@ impl Core {
         let outcome = match result {
             Ok(Ok(n)) => {
                 tracing::info!(forgotten = n, "забыто из памяти");
+                self.hide_today_talk();
                 Ok(Outcome::Done)
             }
             Ok(Err(why)) => Err(ActionError::Invalid(why)),
@@ -3467,6 +3476,14 @@ impl Core {
         };
         self.send_memory_block();
         outcome
+    }
+
+    /// Забыто из памяти — и сегодняшние разговоры, где это звучало, больше не
+    /// попадут нейросети в «сегодня ранее».
+    fn hide_today_talk(&self) {
+        if let Some(brain) = &self.brain {
+            brain.hide_day_log();
+        }
     }
 
     // ---------- «сон» ----------
@@ -3703,11 +3720,17 @@ impl Core {
                     .map_err(error)?
                     .map_err(|why| why.reason())?;
                 tracing::info!(id, "окно: факт забыт");
+                if let Some(brain) = &self.brain {
+                    brain.hide_day_log();
+                }
                 "Забыто (копия — в data\\backups)"
             }
             ("forget_all", _) => {
                 let n = memory.forget_all().map_err(error)?;
                 tracing::info!(forgotten = n, "окно: вся память забыта");
+                if let Some(brain) = &self.brain {
+                    brain.hide_day_log();
+                }
                 "Память очищена (копия — в data\\backups)"
             }
             ("canon", _) => {
@@ -3947,6 +3970,40 @@ impl Core {
         result: &'static str,
         error: Option<String>,
     ) {
+        // Свою команду (не встроенную и не по просьбе нейросети) — запомнить
+        // для нейросети: «а почему не сработало?».
+        let by_llm = self.llm_tool.borrow().is_some();
+        let stopped = error.as_deref() == Some("аварийная остановка");
+        let outcome = match (result, approval.note) {
+            (_, PermissionNote::DryRun) => None,
+            (_, _) if stopped => Some("прервано аварийной остановкой"),
+            ("ok", _) => Some("выполнено"),
+            ("not_executed", PermissionNote::Timeout) => {
+                Some("не выполнено: пользователь не ответил на вопрос-разрешение")
+            }
+            ("not_executed", _) => Some("не выполнено: пользователь не разрешил"),
+            ("failed", _) => Some("не удалось"),
+            _ => None,
+        };
+        if command != LLM_JOURNAL_ID
+            && !is_builtin(command)
+            && !by_llm
+            && let Some(outcome) = outcome
+        {
+            // Слова пользователя (с числом и т. п.), без кнопки — как называется.
+            let said = self.resolver.strip_wake(&approval.heard.text);
+            let phrase = if said.trim().is_empty() {
+                spoken_phrase(&self.registry, command)
+            } else {
+                said
+            };
+            self.recent_commands.borrow_mut().push(
+                Instant::now(),
+                jarvis_app::brain::local_now(),
+                &phrase,
+                outcome,
+            );
+        }
         // Команду просила нейросеть — сообщить ей итог.
         if command != LLM_JOURNAL_ID
             && let Some(tool_use_id) = self.llm_tool.borrow_mut().take()

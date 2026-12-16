@@ -4,6 +4,7 @@
 pub mod answer;
 pub mod brain;
 pub mod claude_task;
+pub mod day_context;
 pub mod lookup;
 pub mod memory;
 pub mod mic_watch;
