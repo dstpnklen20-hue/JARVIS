@@ -17,8 +17,8 @@ use jarvis_actions::{
 };
 use jarvis_app::answer::{SpeechQueue, thinking_cue_due};
 use jarvis_app::brain::{
-    Brain, BrainEvent, BrainOptions, Failure, ModelFactory, ModelTarget, local_now, slot_values,
-    tool_commands,
+    Brain, BrainEvent, BrainOptions, Failure, ModelFactory, ModelTarget, builtin_slot_values,
+    local_now, slot_values, tool_commands,
 };
 use jarvis_app::claude_task::{
     self, ClaudeCli, NotifyPlan, Refined, RunnerEvent, StatusClock, Submission, TaskEnd,
@@ -1225,7 +1225,7 @@ impl Core {
             }
             Resolution::NotUnderstood { best } => {
                 if self.wants_llm(&t.text) {
-                    self.ask_llm(&t.text, now);
+                    self.ask_llm(&t.text, best, now);
                     return;
                 }
                 tracing::info!(?best, "не понял");
@@ -2778,7 +2778,9 @@ impl Core {
         }
     }
 
-    fn ask_llm(&mut self, text: &str, now: Instant) {
+    /// `best` — на какую команду фраза похожа больше всего (догадка
+    /// распознавателя): модели — подсказкой, если эту команду ей можно дать.
+    fn ask_llm(&mut self, text: &str, best: Option<(String, f32)>, now: Instant) {
         self.last_activity = now;
         self.llm_asked = false;
         let question = self.resolver.strip_wake(text);
@@ -2797,14 +2799,42 @@ impl Core {
         } else {
             None
         };
-        let context = jarvis_app::brain::with_recent_commands(
-            jarvis_app::brain::question_context(
-                jarvis_app::brain::local_now(),
-                window.as_ref().map(|w| (w.title.as_str(), w.exe.as_str())),
+        // Только команды пакетов (таймер разбирается своим разбором) и только
+        // с тем же глаголом: «закрой телеграм» не должно подсказывать
+        // «открой телеграм».
+        let near = best
+            .filter(|(id, score)| {
+                *score >= jarvis_app::brain::NEAR_COMMAND_MIN
+                    && !is_builtin(id)
+                    && tool_commands(&self.registry).iter().any(|c| c.id == *id)
+            })
+            // Глагол сверяется со всеми фразами команды («запусти телегу» —
+            // с «запусти телеграм», а не только с первой «открой телеграм»).
+            .filter(|(id, _)| {
+                self.registry.get(id).is_some_and(|c| {
+                    c.phrases
+                        .iter()
+                        .any(|p| jarvis_app::brain::same_lead_word(&question, p))
+                })
+            })
+            .map(|(id, score)| (spoken_phrase(&self.registry, &id), id, score));
+        let context = jarvis_app::brain::with_near_command(
+            jarvis_app::brain::with_recent_commands(
+                jarvis_app::brain::question_context(
+                    jarvis_app::brain::local_now(),
+                    window.as_ref().map(|w| (w.title.as_str(), w.exe.as_str())),
+                ),
+                &self.recent_commands.borrow().lines(now),
             ),
-            &self.recent_commands.borrow().lines(now),
+            near.as_ref()
+                .map(|(phrase, id, score)| (phrase.as_str(), id.as_str(), *score)),
         );
-        tracing::info!(%question, window = window.is_some(), "вопрос нейросети");
+        tracing::info!(
+            %question,
+            window = window.is_some(),
+            near = ?near.as_ref().map(|(_, id, score)| (id, score)),
+            "вопрос нейросети"
+        );
         brain.ask(generation, question.clone(), Some(context));
         if let Some(speech) = &self.speech {
             speech.prepare();
@@ -3846,9 +3876,14 @@ impl Core {
 
     /// Следующая команда, которую попросила нейросеть, — когда Джарвис свободен.
     fn next_llm_command(&mut self, now: Instant) {
+        // И пока Джарвис договаривает итог прошлой команды: фраза таймера
+        // звучит сразу, и следующая команда оборвала бы её («поставь таймеры
+        // на три и на пять минут» — было слышно только про пять).
         let free = self.answer.is_none()
             && self.executing.is_none()
             && self.pending.is_none()
+            && self.speaking.is_none()
+            && !self.gate.is_muted()
             && self.state.accepts_commands();
         if !free {
             return;
@@ -3859,11 +3894,15 @@ impl Core {
         let Some(request) = self.llm_commands.pop_front() else {
             return;
         };
-        let checked = self
-            .registry
-            .get(&request.command)
-            .ok_or_else(|| "такой команды больше нет".to_owned())
-            .and_then(|c| slot_values(c, request.value.as_deref()));
+        // Встроенные — только из `LLM_BUILTINS` (таймер), слоты проверяются там же.
+        let checked = if is_builtin(&request.command) {
+            builtin_slot_values(&request.command, request.value.as_deref())
+        } else {
+            self.registry
+                .get(&request.command)
+                .ok_or_else(|| "такой команды больше нет".to_owned())
+                .and_then(|c| slot_values(c, request.value.as_deref()))
+        };
         match checked {
             Ok(slots) => {
                 tracing::info!(command = %request.command, "команда по просьбе нейросети");
@@ -3876,6 +3915,13 @@ impl Core {
             }
             Err(why) => {
                 tracing::warn!(command = %request.command, %why, "команда нейросети отклонена");
+                // Модели велено не объявлять команду — значит, пользователь
+                // ждёт итога от Джарвиса: отказ должен быть слышен.
+                self.play(if is_builtin(&request.command) {
+                    Reply::OutOfRange
+                } else {
+                    Reply::Failed
+                });
                 if let Some(brain) = &self.brain {
                     brain.outcome(ToolOutcome {
                         tool_use_id: request.tool_use_id,
@@ -4055,6 +4101,10 @@ impl Core {
                 tool_use_id,
                 text: match result {
                     "ok" => "Выполнено.".to_owned(),
+                    // «Сколько осталось» / «отмени таймер», когда таймеров нет.
+                    "nothing" => {
+                        "Выполнено: делать было нечего, Джарвис сказал об этом.".to_owned()
+                    }
                     "not_executed" => "Не выполнено: пользователь не разрешил.".to_owned(),
                     _ => format!(
                         "Не удалось{}.",
@@ -4064,7 +4114,7 @@ impl Core {
                             .unwrap_or_default()
                     ),
                 },
-                is_error: result != "ok",
+                is_error: !matches!(result, "ok" | "nothing"),
             });
         }
         let Some(journal) = &self.journal else {

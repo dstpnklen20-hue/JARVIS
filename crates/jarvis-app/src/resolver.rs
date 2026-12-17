@@ -284,6 +284,8 @@ pub fn spoken_phrase(registry: &Registry, id: &str) -> String {
                 .find(|(b, _)| *b == id)
                 .and_then(|(_, phrases)| phrases.first().copied())
         })
+        // У таймера нет фраз в `BUILTINS`: его разбирает `timer::parse_set`.
+        .or_else(|| (id == BUILTIN_TIMER_SET).then_some("поставь таймер"))
         .unwrap_or(id);
     strip_placeholders(phrase)
         .split_whitespace()
@@ -380,7 +382,9 @@ impl CommandResolver {
         let lead = words
             .iter()
             .take_while(|w| {
-                w.chars().count() <= 2
+                // «Не» — смысл, а не обрывок «Джарвиса»: «Джарвис, не ставь
+                // таймер…» без «не» поставило бы таймер.
+                (w.chars().count() <= 2 && w.as_str() != "не")
                     || self.wake.matches(w)
                     || self.wake.near_miss(std::slice::from_ref(w)).is_some()
             })
@@ -807,6 +811,15 @@ mod tests {
             resolver().strip_wake_lead("погода в самаре"),
             "погода в самаре"
         );
+        // Отрицание остаётся: иначе «не ставь таймер…» стало бы командой.
+        assert_eq!(
+            resolver().strip_wake_lead("джарвис не ставь таймер на пять минут"),
+            "не ставь таймер на пять минут"
+        );
+        assert!(matches!(
+            resolver().resolve("не ставь таймер на пять минут"),
+            Resolution::NotUnderstood { .. }
+        ));
     }
 
     #[test]

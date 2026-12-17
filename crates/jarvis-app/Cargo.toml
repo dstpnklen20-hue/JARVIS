@@ -25,6 +25,7 @@ jarvis-audio.workspace = true
 jarvis-core.workspace = true
 jarvis-llm.workspace = true
 jarvis-nlu.workspace = true
+strsim.workspace = true
 jarvis-platform.workspace = true
 
 anyhow.workspace = true

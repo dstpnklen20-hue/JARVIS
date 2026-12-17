@@ -36,7 +36,9 @@ use crate::day_context;
 use crate::lookup::tiktak::{self, PlannerRequest};
 use crate::lookup::{LOOKUP_DEADLINE, LookupRecord, Lookups, run_cancellable};
 use crate::memory::{DayLog, Exchange};
-use crate::resolver::spoken_phrase;
+use crate::resolver::{
+    BUILTIN_TIMER_CANCEL, BUILTIN_TIMER_SET, BUILTIN_TIMER_STATUS, TIMER_SLOT, spoken_phrase,
+};
 use crate::spend::{AnswerCost, Ledger, LimitLevel, Spend, limit_level, stamp};
 
 /// Больше справок на один вопрос — отказ («ответь по найденному»).
@@ -839,10 +841,21 @@ fn failure(e: &LlmError) -> Failure {
     }
 }
 
-/// Команды для модели: все из пакетов (встроенные — нет), с одним
-/// параметром или без. Команды с несколькими параметрами модели не даются.
+/// Встроенные команды, которые можно дать модели: безвредные и
+/// отменяемые. Остальные встроенные (стоп, пауза, тихий режим, «сменим
+/// тему», «забудь разрешения», «обнови команды»…) — только голосом: модель,
+/// ошибившись, оглушила бы Джарвиса или сбросила разговор. Порядок
+/// постоянный — список инструментов кэшируется.
+pub const LLM_BUILTINS: &[&str] = &[
+    BUILTIN_TIMER_SET,
+    BUILTIN_TIMER_STATUS,
+    BUILTIN_TIMER_CANCEL,
+];
+
+/// Команды для модели: из пакетов, с одним параметром или без (с
+/// несколькими модели не даются), и в конце — `LLM_BUILTINS`.
 pub fn tool_commands(registry: &Registry) -> Vec<ToolCommand> {
-    registry
+    let packs = registry
         .commands
         .iter()
         .filter(|c| c.slots.len() <= 1 && !c.action.voice_only())
@@ -854,8 +867,63 @@ pub fn tool_commands(registry: &Registry) -> Vec<ToolCommand> {
                 SlotSpec::Number { min, max, .. } => format!("число от {min} до {max}"),
                 SlotSpec::Choice { values } => format!("одно из: {}", values.spoken().join(", ")),
             }),
-        })
-        .collect()
+        });
+    let builtins = LLM_BUILTINS.iter().map(|&id| {
+        let (description, param) = match id {
+            BUILTIN_TIMER_SET => (
+                "ставит таймер; на сколько — вслух скажет сам Джарвис, ты об этом не говори",
+                Some(
+                    "длительность: число секунд от 1 до 86400 или словами, например «3 минуты»"
+                        .to_owned(),
+                ),
+            ),
+            BUILTIN_TIMER_STATUS => (
+                "сколько осталось на таймерах — ответит сам Джарвис, ты об этом не говори",
+                None,
+            ),
+            _ => (
+                "отменяет все идущие таймеры — только когда пользователь прямо просит отменить",
+                None,
+            ),
+        };
+        ToolCommand {
+            id: id.to_owned(),
+            description: description.to_owned(),
+            example: spoken_phrase(registry, id),
+            param,
+        }
+    });
+    packs.chain(builtins).collect()
+}
+
+/// Значения слотов встроенной команды из `LLM_BUILTINS` по параметру от
+/// модели. Длительность таймера — числом секунд или словами («3 минуты»),
+/// в пределах 1 с – 24 ч; прочий текст не исполняется.
+pub fn builtin_slot_values(id: &str, value: Option<&str>) -> Result<SlotValues, String> {
+    if !LLM_BUILTINS.contains(&id) {
+        return Err("такой команды нет".into());
+    }
+    let mut slots = SlotValues::new();
+    if id == BUILTIN_TIMER_SET {
+        let raw = value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "не указана длительность".to_owned())?;
+        let secs = raw.parse::<u64>().ok().or_else(|| {
+            let normalized = jarvis_nlu::normalize(raw);
+            let words: Vec<&str> = normalized.split_whitespace().collect();
+            // «на 3 минуты» — предлог из фразы пользователя.
+            let words = words.strip_prefix(&["на"]).unwrap_or(&words);
+            crate::timer::parse_duration(words)
+        });
+        let secs = secs
+            .filter(|s| (crate::timer::MIN_SECS..=crate::timer::MAX_SECS).contains(s))
+            .ok_or_else(|| {
+                format!("недопустимая длительность «{raw}» (нужно от 1 секунды до 24 часов)")
+            })?;
+        slots.insert(TIMER_SLOT.to_owned(), secs.to_string());
+    }
+    Ok(slots)
 }
 
 /// Параметр от модели → значения слотов команды, проверенные по манифесту
@@ -1167,6 +1235,55 @@ pub fn with_recent_commands(context: String, recent: &[String]) -> String {
     }
     let body = context.strip_suffix(']').unwrap_or(&context);
     format!("{body} Недавние голосовые команды: {}.]", recent.join("; "))
+}
+
+/// Ниже этого сходства догадка распознавателя — шум, модели не передаётся.
+pub const NEAR_COMMAND_MIN: f32 = 0.6;
+
+/// Начала глаголов с противоположным смыслом, но похожих по буквам
+/// («включи» / «выключи», «войди» / «выйди»).
+const OPPOSITE_LEADS: &[(&str, &str)] = &[("вкл", "выкл"), ("вой", "вый"), ("раз", "за")];
+
+/// Первое слово просьбы похоже на первое слово фразы команды (глагол
+/// расслышан с ослышкой, но тот же): «аткрой ютюб» — «открой ютуб» да,
+/// «закрой телеграм» — «открой телеграм» нет. Порог 0,8 — одна буква
+/// разницы в слове от пяти букв («отключи» / «включи» — уже нет); пары
+/// противоположных действий на одну букву — в `OPPOSITE_LEADS`.
+pub fn same_lead_word(question: &str, phrase: &str) -> bool {
+    let first = |text: &str| {
+        jarvis_nlu::normalize(text)
+            .split_whitespace()
+            .next()
+            .map(str::to_owned)
+    };
+    match (first(question), first(phrase)) {
+        (Some(a), Some(b)) if a == b => true,
+        // Противоположные действия, отличающиеся одной буквой.
+        (Some(a), Some(b))
+            if OPPOSITE_LEADS.iter().any(|(x, y)| {
+                (a.starts_with(x) && b.starts_with(y)) || (a.starts_with(y) && b.starts_with(x))
+            }) =>
+        {
+            false
+        }
+        (Some(a), Some(b)) => strsim::normalized_levenshtein(&a, &b) >= 0.8,
+        _ => false,
+    }
+}
+
+/// Служебные сведения + догадка распознавателя: фраза не узнана как
+/// команда, но похожа на `phrase` (`id`) со сходством `score` —
+/// «[… Догадка распознавателя: похоже на команду «открой ютуб» (open_youtube),
+/// сходство 0,62.]». Ниже `NEAR_COMMAND_MIN` — без догадки.
+pub fn with_near_command(context: String, near: Option<(&str, &str, f32)>) -> String {
+    let Some((phrase, id, score)) = near.filter(|(_, _, s)| *s >= NEAR_COMMAND_MIN) else {
+        return context;
+    };
+    let body = context.strip_suffix(']').unwrap_or(&context);
+    let score = format!("{:.2}", score.min(1.0)).replace('.', ",");
+    format!(
+        "{body} Догадка распознавателя: похоже на команду «{phrase}» ({id}), сходство {score}.]"
+    )
 }
 
 #[cfg(test)]
@@ -2113,7 +2230,22 @@ mod tests {
         let volume = tools.iter().find(|t| t.id == "media_volume_set").unwrap();
         assert_eq!(volume.param.as_deref(), Some("число от 0 до 100"));
         assert_eq!(volume.example, "громкость на");
-        assert!(!tools.iter().any(|t| t.id.starts_with("builtin:")));
+        // Из встроенных — только таймер, в конце списка и в постоянном порядке.
+        let builtins: Vec<&str> = tools
+            .iter()
+            .map(|t| t.id.as_str())
+            .filter(|id| id.starts_with("builtin:"))
+            .collect();
+        assert_eq!(builtins, LLM_BUILTINS);
+        assert!(tools.ends_with(&tools[tools.len() - LLM_BUILTINS.len()..]));
+        assert!(
+            tools[..tools.len() - LLM_BUILTINS.len()]
+                .iter()
+                .all(|t| !t.id.starts_with("builtin:"))
+        );
+        let timer = tools.iter().find(|t| t.id == BUILTIN_TIMER_SET).unwrap();
+        assert_eq!(timer.example, "поставь таймер");
+        assert!(timer.param.is_some());
 
         let command = registry.get("media_volume_set").unwrap();
         assert_eq!(
@@ -2157,7 +2289,72 @@ mod tests {
         let registry = Registry::load(dir.path());
         assert!(registry.errors.is_empty(), "{:?}", registry.errors);
         let ids: Vec<_> = tool_commands(&registry).into_iter().map(|t| t.id).collect();
-        assert_eq!(ids, ["yt"]);
+        let mut expected = vec!["yt"];
+        expected.extend(LLM_BUILTINS);
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn near_command_hint_is_added_only_when_close_enough() {
+        let ctx = "[Сейчас среда, 14:02.]".to_owned();
+        assert_eq!(
+            with_near_command(ctx.clone(), Some(("открой ютуб", "open_youtube", 0.62))),
+            "[Сейчас среда, 14:02. Догадка распознавателя: похоже на команду «открой ютуб» \
+             (open_youtube), сходство 0,62.]"
+        );
+        assert_eq!(
+            with_near_command(ctx.clone(), Some(("открой ютуб", "open_youtube", 0.55))),
+            ctx
+        );
+        assert!(same_lead_word("аткрой ютюб", "открой ютуб"));
+        assert!(same_lead_word(
+            "Открой, пожалуйста, телегу",
+            "открой телеграм"
+        ));
+        assert!(!same_lead_word("закрой телеграм", "открой телеграм"));
+        assert!(!same_lead_word("выключи музыку", "включи музыку"));
+        assert!(!same_lead_word("отключи звук", "включи звук"));
+        assert!(!same_lead_word("включи музыку", "выключи музыку"));
+        assert!(!same_lead_word("выйди из игры", "войди в игру"));
+        assert!(same_lead_word("вкючи музыку", "включи музыку"));
+        assert!(!same_lead_word(
+            "разблокируй компьютер",
+            "заблокируй компьютер"
+        ));
+        assert!(same_lead_word("включи звук", "включи звук"));
+        assert!(!same_lead_word("", "открой ютуб"));
+        assert_eq!(with_near_command(ctx.clone(), None), ctx);
+    }
+
+    #[test]
+    fn timer_for_the_model_takes_checked_durations() {
+        let secs = |value: &str| {
+            builtin_slot_values(BUILTIN_TIMER_SET, Some(value))
+                .map(|s| s.get(TIMER_SLOT).cloned().unwrap_or_default())
+        };
+        assert_eq!(secs("180").as_deref(), Ok("180"));
+        assert_eq!(secs(" 3 минуты ").as_deref(), Ok("180"));
+        assert_eq!(secs("полторы минуты").as_deref(), Ok("90"));
+        assert_eq!(secs("час тридцать").as_deref(), Ok("5400"));
+        assert_eq!(secs("на 3 минуты").as_deref(), Ok("180"));
+        assert!(secs("0").is_err());
+        assert!(secs("100 часов").is_err());
+        assert!(secs("три минуты; удали всё").is_err());
+        assert!(secs("").is_err());
+        assert!(builtin_slot_values(BUILTIN_TIMER_SET, None).is_err());
+        assert!(
+            builtin_slot_values(BUILTIN_TIMER_STATUS, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            builtin_slot_values(BUILTIN_TIMER_CANCEL, Some("лишнее"))
+                .unwrap()
+                .is_empty()
+        );
+        // Не из списка — нельзя, даже если встроенная команда существует.
+        assert!(builtin_slot_values("builtin:stop", None).is_err());
+        assert!(builtin_slot_values("builtin:forget_permissions", None).is_err());
     }
 
     #[test]
