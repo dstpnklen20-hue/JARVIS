@@ -590,6 +590,9 @@ pub struct Core {
     memory: Option<Memory>,
     /// «Забудь» от нейросети, ждущие подтверждения, — по одному.
     memory_forget: VecDeque<MemoryRequest>,
+    /// День, когда блок памяти отправлен нейросети: наступил новый — перед
+    /// вопросом отправить заново (факты с прошедшим сроком — в архив).
+    memory_day: Option<time::Date>,
     /// «Забудь», о котором сейчас спрашиваем.
     memory_pending: Option<MemoryRequest>,
     /// Предложения нейросети записать в Tik Tak — по одному вопросу.
@@ -778,6 +781,7 @@ impl Core {
             llm_commands: VecDeque::new(),
             memory,
             memory_forget: VecDeque::new(),
+            memory_day: None,
             memory_pending: None,
             planner_queue: VecDeque::new(),
             planner_pending: None,
@@ -2778,6 +2782,9 @@ impl Core {
         self.last_activity = now;
         self.llm_asked = false;
         let question = self.resolver.strip_wake(text);
+        if self.memory.is_some() && self.memory_day != Some(local_now().date()) {
+            self.send_memory_block();
+        }
         let Some(brain) = &self.brain else {
             return;
         };
@@ -3199,6 +3206,7 @@ impl Core {
                 text,
                 importance,
                 replaces,
+                until,
             } = &request.op
             else {
                 self.memory_forget.push_back(request);
@@ -3208,33 +3216,55 @@ impl Core {
                 self.memory_outcome(&request.tool_use_id, Err("память выключена".into()));
                 continue;
             };
-            let outcome = match memory.remember(text, *importance, *replaces, local_now()) {
-                Ok(Ok(done)) => {
-                    tracing::info!(id = done.id, updated = done.updated, "запомнено");
-                    Ok(format!(
-                        "{} как f{}.",
-                        if done.updated {
-                            "Обновлено"
-                        } else {
-                            "Запомнено"
-                        },
-                        done.id
-                    ))
+            let today = local_now().date();
+            let until = match until.as_deref().map(jarvis_app::memory::parse_day) {
+                None => None,
+                Some(Some(day)) if day >= today => Some(day),
+                Some(Some(_)) => {
+                    self.memory_outcome(
+                        &request.tool_use_id,
+                        Err(format!(
+                            "срок until уже прошёл (сегодня {today}) — проверь год"
+                        )),
+                    );
+                    continue;
                 }
-                Ok(Err(why)) => {
-                    tracing::info!(reason = %why.reason(), "не запомнено");
-                    if !self.speak(why.spoken().into(), Purpose::Notice) {
-                        self.play(Reply::Failed);
-                    }
-                    Err(why.reason())
-                }
-                Err(e) => {
-                    let why = jarvis_core::error_chain(&e);
-                    tracing::error!(error = %why, "память не записана");
-                    self.play(Reply::Failed);
-                    Err(why)
+                Some(None) => {
+                    self.memory_outcome(
+                        &request.tool_use_id,
+                        Err("until — не настоящая дата".into()),
+                    );
+                    continue;
                 }
             };
+            let outcome =
+                match memory.remember_until(text, *importance, *replaces, until, local_now()) {
+                    Ok(Ok(done)) => {
+                        tracing::info!(id = done.id, updated = done.updated, "запомнено");
+                        Ok(format!(
+                            "{} как f{}.",
+                            if done.updated {
+                                "Обновлено"
+                            } else {
+                                "Запомнено"
+                            },
+                            done.id
+                        ))
+                    }
+                    Ok(Err(why)) => {
+                        tracing::info!(reason = %why.reason(), "не запомнено");
+                        if !self.speak(why.spoken().into(), Purpose::Notice) {
+                            self.play(Reply::Failed);
+                        }
+                        Err(why.reason())
+                    }
+                    Err(e) => {
+                        let why = jarvis_core::error_chain(&e);
+                        tracing::error!(error = %why, "память не записана");
+                        self.play(Reply::Failed);
+                        Err(why)
+                    }
+                };
             self.memory_outcome(&request.tool_use_id, outcome);
             self.send_memory_block();
         }
@@ -3251,7 +3281,19 @@ impl Core {
         }
     }
 
-    fn send_memory_block(&self) {
+    fn send_memory_block(&mut self) {
+        // Факты с прошедшим сроком — в архив, прежде чем блок уйдёт нейросети.
+        self.memory_day = Some(local_now().date());
+        if let Some(memory) = self.memory.as_mut() {
+            match memory.expire(local_now().date()) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(expired = n, "факты с прошедшим сроком — в архив"),
+                Err(e) => tracing::warn!(
+                    error = %jarvis_core::error_chain(&e),
+                    "факты с прошедшим сроком не убраны"
+                ),
+            }
+        }
         if let (Some(brain), Some(memory)) = (&self.brain, &self.memory) {
             brain.set_memory(memory.prompt_block_with_notes(&self.registry.note_files()));
         }
@@ -4446,7 +4488,7 @@ fn spawn_brain(
             DayLog::disabled()
         },
         memory_tool: memory,
-        lookups: jarvis_app::lookup::from_config(config),
+        lookups: jarvis_app::lookup::from_config(config, Some(data_dir)),
         planner_tool: config.llm.enabled && config.tiktak.enabled,
     };
     Brain::spawn(

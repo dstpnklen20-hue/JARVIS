@@ -539,6 +539,7 @@ pub fn memory_json(view: &MemoryView<'_>) -> Value {
                     Source::Hand => "вручную",
                 },
                 "when": short_when(&f.updated),
+                "until": f.until.as_deref().map(short_when),
             })
         })
         .collect();
@@ -656,6 +657,7 @@ mod tests {
                 ops: vec![DreamOp::Add {
                     text: "Любит крепкий чай".into(),
                     importance: 1,
+                    until: None,
                 }],
                 diary: Some("Обсуждали расписание.".into()),
             },

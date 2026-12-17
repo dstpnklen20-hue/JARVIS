@@ -113,6 +113,8 @@ pub enum MemoryOp {
         /// 1 — мелочь, 2 — обычное, 3 — важное.
         importance: u8,
         replaces: Option<u32>,
+        /// `ГГГГ-ММ-ДД` — до какого дня факт актуален.
+        until: Option<String>,
     },
     Forget {
         ids: Vec<u32>,
@@ -136,6 +138,8 @@ pub fn memory_tool_definition() -> Value {
               «имей в виду, что…»). text — одно короткое утверждение в третьем лице, понятное \
               без контекста разговора («Пары по сопромату — по средам в десять утра»). Пароли, \
               коды, номера карт и документов не запоминай — скажи, что такое не хранишь.\n\
+            - Факт о событии или со сроком («экзамен 25 декабря») — с until: на следующий день \
+              он сам уйдёт в архив.\n\
             - Если новое противоречит известному факту — сначала переспроси пользователя; \
               согласился — remember с replaces = номер старого факта.\n\
             - forget — убрать факты по номерам (ids), когда пользователь просит забыть что-то; \
@@ -151,6 +155,10 @@ pub fn memory_tool_definition() -> Value {
                     "description": "для remember: 1 — мелочь, 2 — обычное, 3 — важное"
                 },
                 "replaces": {"type": "integer", "description": "для remember: номер заменяемого факта"},
+                "until": {
+                    "type": "string",
+                    "description": "для remember: ГГГГ-ММ-ДД — до какого дня факт актуален (дата события, конец срока); у постоянного факта не указывай"
+                },
                 "ids": {
                     "type": "array", "items": {"type": "integer"},
                     "description": "для forget: номера фактов"
@@ -160,6 +168,16 @@ pub fn memory_tool_definition() -> Value {
         },
         "eager_input_streaming": true
     })
+}
+
+/// `ГГГГ-ММ-ДД` по форме (существует ли такой день — проверит память).
+fn looks_like_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 /// Проверка формы вызова памяти. `Err` — текст для `tool_result` с `is_error`.
@@ -195,10 +213,20 @@ pub fn parse_memory_call(call: &ToolCall) -> Result<MemoryRequest, String> {
                 Value::Null => None,
                 v => Some(id(v).ok_or_else(|| "replaces — номер факта".to_owned())?),
             };
+            let until = match &input["until"] {
+                Value::Null => None,
+                v => Some(
+                    v.as_str()
+                        .filter(|u| looks_like_date(u))
+                        .ok_or_else(|| "until — дата ГГГГ-ММ-ДД".to_owned())?
+                        .to_owned(),
+                ),
+            };
             MemoryOp::Remember {
                 text: text.to_owned(),
                 importance,
                 replaces,
+                until,
             }
         }
         Some("forget") => {
@@ -333,7 +361,8 @@ mod tests {
             MemoryOp::Remember {
                 text: "Пары по средам".into(),
                 importance: 2,
-                replaces: None
+                replaces: None,
+                until: None
             }
         );
         assert_eq!(
@@ -343,8 +372,23 @@ mod tests {
             MemoryOp::Remember {
                 text: "x".into(),
                 importance: 3,
-                replaces: Some(7)
+                replaces: Some(7),
+                until: None
             }
+        );
+        assert_eq!(
+            memory_call(json!({"op": "remember", "text": "Экзамен", "until": "2026-12-25"}))
+                .unwrap()
+                .op,
+            MemoryOp::Remember {
+                text: "Экзамен".into(),
+                importance: 2,
+                replaces: None,
+                until: Some("2026-12-25".into())
+            }
+        );
+        assert!(
+            memory_call(json!({"op": "remember", "text": "x", "until": "25 декабря"})).is_err()
         );
         assert_eq!(
             memory_call(json!({"op": "forget", "ids": [3, 5]}))

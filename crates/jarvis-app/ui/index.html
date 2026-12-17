@@ -1233,6 +1233,7 @@ function renderMemory(m) {
     body.appendChild(el("div", "m-text", f.text));
     const meta = [`f${f.id}`, f.source, f.when];
     if (f.important) meta.push("важное");
+    if (f.until) meta.push("до " + f.until);
     if (!f.confirmed) meta.push("не подтверждено");
     body.appendChild(el("div", "m-meta", meta.join(" · ")));
     box.appendChild(body);
