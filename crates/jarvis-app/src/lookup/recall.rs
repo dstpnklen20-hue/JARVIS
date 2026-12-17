@@ -172,7 +172,7 @@ fn search(
 
 /// Слово запроса есть среди слов текста (у длинных — по первым пяти буквам:
 /// «декабря» и «декабрь»).
-fn matches_any(word: &str, have: &BTreeSet<String>) -> bool {
+pub(super) fn matches_any(word: &str, have: &BTreeSet<String>) -> bool {
     if have.contains(word) {
         return true;
     }
@@ -273,6 +273,10 @@ impl Lookups for Recall {
             }
         }
         out
+    }
+
+    fn private(&self, _name: &str) -> bool {
+        true
     }
 
     fn source_label(&self, _name: &str) -> &'static str {

@@ -4488,7 +4488,16 @@ fn spawn_brain(
             DayLog::disabled()
         },
         memory_tool: memory,
-        lookups: jarvis_app::lookup::from_config(config, Some(data_dir)),
+        lookups: jarvis_app::lookup::from_config(
+            config,
+            Some(data_dir),
+            &registry
+                .note_files()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect::<Vec<_>>(),
+            true,
+        ),
         planner_tool: config.llm.enabled && config.tiktak.enabled,
     };
     Brain::spawn(

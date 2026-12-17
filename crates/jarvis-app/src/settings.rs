@@ -66,6 +66,12 @@ pub struct SettingsForm {
     pub tiktak: bool,
     /// Путь к коннектору Tik Tak (`[tiktak] connector`).
     pub tiktak_connector: String,
+    /// Заметки Obsidian для нейросети (`[obsidian] enabled`).
+    pub obsidian: bool,
+    /// Папка хранилища (`[obsidian] vault`); пусто — найти самому.
+    pub obsidian_vault: String,
+    /// Папки-исключения через точку с запятой (`[obsidian] exclude`).
+    pub obsidian_exclude: String,
 }
 
 /// Самопроверка при запуске: варианты для окна.
@@ -254,6 +260,9 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
         "city": config.search.city,
         "tiktak": config.tiktak.enabled,
         "tiktak_connector": tiktak_connector(root, config),
+        "obsidian": config.obsidian.enabled,
+        "obsidian_vault": config.obsidian.vault.to_string_lossy(),
+        "obsidian_exclude": config.obsidian.exclude.join("; "),
     }})
 }
 
@@ -532,7 +541,35 @@ fn apply(
         set(&mut doc, "tiktak", "enabled", form.tiktak.into())?;
         changed.push("Tik Tak");
     }
+    let vault = form.obsidian_vault.trim().trim_matches('"');
+    if vault != config.obsidian.vault.to_string_lossy() {
+        set(&mut doc, "obsidian", "vault", vault.into())?;
+        changed.push("хранилище Obsidian");
+    }
+    let exclude = exclude_list(&form.obsidian_exclude);
+    if exclude != config.obsidian.exclude {
+        let array: toml_edit::Array = exclude.iter().map(String::as_str).collect();
+        set(&mut doc, "obsidian", "exclude", array.into())?;
+        changed.push("папки-исключения Obsidian");
+    }
+    if form.obsidian != config.obsidian.enabled {
+        set(&mut doc, "obsidian", "enabled", form.obsidian.into())?;
+        changed.push("заметки Obsidian");
+    }
     Ok((doc.to_string(), changed))
+}
+
+/// Папки через точку с запятой → список (косые — прямые). Запятая бывает в
+/// имени папки, поэтому не разделитель.
+fn exclude_list(text: &str) -> Vec<String> {
+    text.split([';', '\n'])
+        .map(|f| {
+            f.trim()
+                .trim_matches(['"', '\'', '/', '\\'])
+                .replace('\\', "/")
+        })
+        .filter(|f| !f.is_empty())
+        .collect()
 }
 
 /// Коннектор Tik Tak для окна: из настроек, а если не задан — найденный рядом
@@ -666,6 +703,9 @@ mod tests {
             city: config.search.city.clone(),
             tiktak: config.tiktak.enabled,
             tiktak_connector: config.tiktak.connector.to_string_lossy().into_owned(),
+            obsidian: config.obsidian.enabled,
+            obsidian_vault: config.obsidian.vault.to_string_lossy().into_owned(),
+            obsidian_exclude: config.obsidian.exclude.join("; "),
         }
     }
 
@@ -808,6 +848,36 @@ mod tests {
         assert!(new.search.enabled);
         assert_eq!(new.search.city, "Нижний Новгород");
         // Тот же город другими пробелами — не изменение.
+        assert!(apply(&text, &new, &f).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn obsidian_is_written() {
+        let cfg = config(USER);
+        let mut f = form(&cfg);
+        f.obsidian = true;
+        f.obsidian_vault = r#" "D:\Заметки\Obsidian" "#.into();
+        f.obsidian_exclude = " Life\\Здоровье ; Архив/ ; Личное, медицина;".into();
+        let (text, changed) = apply(USER, &cfg, &f).unwrap();
+        assert_eq!(
+            changed,
+            [
+                "хранилище Obsidian",
+                "папки-исключения Obsidian",
+                "заметки Obsidian"
+            ]
+        );
+        let new = config(&text);
+        assert!(new.obsidian.enabled);
+        assert_eq!(
+            new.obsidian.vault,
+            std::path::PathBuf::from(r"D:\Заметки\Obsidian")
+        );
+        assert_eq!(
+            new.obsidian.exclude,
+            ["Life/Здоровье", "Архив", "Личное, медицина"]
+        );
+        let f = form(&new);
         assert!(apply(&text, &new, &f).unwrap().1.is_empty());
     }
 

@@ -699,6 +699,18 @@
           <input class="field" type="text" id="set-tiktak-connector" placeholder="F:\…\tiktak-mcp.mjs" spellcheck="false">
         </div>
         <div class="row">
+          <label>Заметки Obsidian<small>нейросеть ищет и читает ваши заметки (только чтение); найденное уходит в нейросеть вместе с разговором</small></label>
+          <span class="switch"><input type="checkbox" id="set-obsidian"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Хранилище Obsidian<small>папка, где лежит .obsidian; пусто — Джарвис найдёт её по файлам «запиши идею»</small></label>
+          <input class="field" type="text" id="set-obsidian-vault" placeholder="найти самому" spellcheck="false">
+        </div>
+        <div class="row">
+          <label>Не заглядывать в папки<small>внутри хранилища, через точку с запятой, например Life/Здоровье; Архив</small></label>
+          <input class="field" type="text" id="set-obsidian-exclude" placeholder="нет" spellcheck="false">
+        </div>
+        <div class="row">
           <label>Сервер нейросети<small>посредник, адрес https://…; пусто — напрямую в Anthropic</small></label>
           <input class="field" type="text" id="set-server" placeholder="напрямую в Anthropic" spellcheck="false">
         </div>
@@ -1305,6 +1317,9 @@ function fillSettings(s) {
   $("set-city").value = s.city;
   $("set-tiktak").checked = s.tiktak;
   $("set-tiktak-connector").value = s.tiktak_connector;
+  $("set-obsidian").checked = s.obsidian;
+  $("set-obsidian-vault").value = s.obsidian_vault;
+  $("set-obsidian-exclude").value = s.obsidian_exclude;
   $("search-key-status").textContent = s.has_search_key
     ? "Tavily, задан — хранится в Windows"
     : "Tavily, не задан — новости и поиск без него не работают";
@@ -1345,6 +1360,9 @@ $("save").addEventListener("click", () => send({
   city: $("set-city").value.trim(),
   tiktak: $("set-tiktak").checked,
   tiktak_connector: $("set-tiktak-connector").value.trim(),
+  obsidian: $("set-obsidian").checked,
+  obsidian_vault: $("set-obsidian-vault").value.trim(),
+  obsidian_exclude: $("set-obsidian-exclude").value.trim(),
   model: $("set-model").value,
   backup_model: $("set-backup").value,
   server: $("set-server").value.trim(),
@@ -1423,6 +1441,9 @@ if (native) {
       city: "",
       tiktak: false,
       tiktak_connector: "F:\\Tik Tak app\\mcp\\dist\\tiktak-mcp.mjs",
+      obsidian: false,
+      obsidian_vault: "",
+      obsidian_exclude: "",
       models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
       model: "claude-sonnet-5",
       backups: [{ value: "", label: "Нет" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],

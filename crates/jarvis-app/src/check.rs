@@ -150,6 +150,7 @@ fn collect(explicit_root: Option<&Path>) -> (String, Vec<Item>) {
         items.extend(check_llm(&root, config));
         items.push(check_search(config));
         items.push(check_tiktak(config));
+        items.push(check_obsidian(&root, config));
         items.push(match crate::daemon::check_hotkey(config) {
             Ok(Some(spec)) => Item::new(
                 Status::Ok,
@@ -451,6 +452,52 @@ fn check_tiktak(config: &Config) -> Item {
         ),
         Err(why) => Item::new(Status::Fail, TITLE, why).with_notes(vec![
             "вход в аккаунт: node \"<путь к tiktak-mcp.mjs>\" login".to_owned(),
+        ]),
+    }
+}
+
+fn check_obsidian(root: &Path, config: &Config) -> Item {
+    const TITLE: &str = "Заметки Obsidian";
+    if !config.obsidian.enabled {
+        return Item::new(
+            Status::Skip,
+            TITLE,
+            "выключены ([obsidian] enabled = false)",
+        );
+    }
+    if !config.llm.enabled {
+        return Item::new(Status::Skip, TITLE, "нужна нейросеть ([llm] enabled)");
+    }
+    use jarvis_app::lookup::notes::{Notes, Vault};
+    let source = if config.obsidian.vault.as_os_str().is_empty() {
+        let registry = Registry::load(&resolve(root, &config.paths.commands));
+        Vault::FindBy(
+            registry
+                .note_files()
+                .into_iter()
+                .map(|(path, _)| path.to_path_buf())
+                .collect(),
+        )
+    } else {
+        Vault::Fixed(config.obsidian.vault.clone())
+    };
+    let notes = Notes::new(source, &config.obsidian.exclude, false);
+    let started = std::time::Instant::now();
+    match notes
+        .vault()
+        .and_then(|vault| notes.scan().map(|count| (vault, count)))
+    {
+        Ok((vault, count)) => Item::new(
+            if count == 0 { Status::Warn } else { Status::Ok },
+            TITLE,
+            format!(
+                "{count} заметок в «{}», прочитано за {} мс (только чтение)",
+                vault.display(),
+                started.elapsed().as_millis()
+            ),
+        ),
+        Err(why) => Item::new(Status::Fail, TITLE, why).with_notes(vec![
+            "папку хранилища можно указать в окне настроек («Хранилище Obsidian»)".to_owned(),
         ]),
     }
 }

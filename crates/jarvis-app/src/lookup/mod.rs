@@ -24,6 +24,7 @@ use jarvis_core::slots::SlotValues;
 use jarvis_llm::ToolCall;
 use serde_json::Value;
 
+pub mod notes;
 pub mod rates;
 pub mod recall;
 pub mod search;
@@ -85,6 +86,16 @@ pub trait Lookups: Send + Sync {
     /// Джарвис собирает сам: после него в этом ответе не запоминать и не
     /// выполнять команды (вставка на странице может их подсказать).
     fn untrusted(&self, _name: &str) -> bool {
+        false
+    }
+    /// Справка показывает модели личное пользователя (заметки, память,
+    /// расписание): после неё в этом ответе не уходят запросы наружу.
+    fn private(&self, _name: &str) -> bool {
+        false
+    }
+    /// Справка отправляет текст от модели стороннему сервису (поиск в
+    /// интернете) — после личного в том же ответе не выполняется.
+    fn sends_out(&self, _name: &str) -> bool {
         false
     }
     /// Откуда данные — в пометке перед текстом справки для модели.
@@ -233,9 +244,14 @@ impl Default for Endpoints {
 /// Справки по настройкам: `[search] enabled` и нейросеть включены — настоящие,
 /// иначе `None`. Клиент не создался — без справок (в лог).
 /// `data_dir` — папка данных: с долгой памятью включается и поиск по ней.
+/// `note_files` — файлы заметок команд (по ним находится хранилище Obsidian,
+/// если оно не задано); `background` — Джарвис запущен надолго: заметки
+/// прочитать заранее, в фоне.
 pub fn from_config(
     config: &jarvis_core::Config,
     data_dir: Option<&std::path::Path>,
+    note_files: &[&std::path::Path],
+    background: bool,
 ) -> Option<Arc<dyn Lookups>> {
     if !config.llm.enabled {
         return None;
@@ -261,6 +277,27 @@ pub fn from_config(
         parts.push(Arc::new(tiktak::Tiktak::new(
             config.tiktak.connector.clone(),
         )));
+    }
+    if config.obsidian.enabled {
+        // Хранилище может появиться позже (Google Диск подключается не
+        // сразу) — инструменты есть всегда, недоступность — ошибкой справки.
+        let source = if config.obsidian.vault.as_os_str().is_empty() {
+            notes::Vault::FindBy(note_files.iter().map(|p| p.to_path_buf()).collect())
+        } else {
+            notes::Vault::Fixed(config.obsidian.vault.clone())
+        };
+        let notes = notes::Notes::new(source, &config.obsidian.exclude, background);
+        match notes.vault() {
+            Ok(vault) => tracing::info!(
+                vault = %vault.display(),
+                excluded = config.obsidian.exclude.len(),
+                "заметки Obsidian для нейросети включены (только чтение)"
+            ),
+            Err(why) => {
+                tracing::warn!(%why, "заметки Obsidian включены, но хранилище пока недоступно")
+            }
+        }
+        parts.push(notes);
     }
     if config.llm.enabled
         && config.memory.enabled
@@ -296,6 +333,14 @@ impl Lookups for Combined {
 
     fn untrusted(&self, name: &str) -> bool {
         self.owner(name).is_some_and(|l| l.untrusted(name))
+    }
+
+    fn private(&self, name: &str) -> bool {
+        self.owner(name).is_some_and(|l| l.private(name))
+    }
+
+    fn sends_out(&self, name: &str) -> bool {
+        self.owner(name).is_some_and(|l| l.sends_out(name))
     }
 
     fn source_label(&self, name: &str) -> &'static str {
@@ -409,6 +454,12 @@ impl Lookups for WebLookups {
 
     fn untrusted(&self, name: &str) -> bool {
         name == SEARCH_TOOL
+    }
+
+    /// Поиск — запрос модели целиком, погода — город (свободный текст до
+    /// 60 знаков); курсы — только коды валют, наружу ничего своего.
+    fn sends_out(&self, name: &str) -> bool {
+        name == SEARCH_TOOL || name == WEATHER_TOOL
     }
 
     fn describe(&self, call: &ToolCall) -> String {

@@ -51,6 +51,7 @@ pub struct Config {
     pub memory: Memory,
     pub search: Search,
     pub tiktak: Tiktak,
+    pub obsidian: Obsidian,
     pub logging: Logging,
     pub paths: Paths,
     /// Каталог моделей посредника (`config/models.toml`) — не раздел
@@ -309,6 +310,30 @@ pub struct Tiktak {
     pub enabled: bool,
     /// Путь к `tiktak-mcp.mjs` (запускается через `node`).
     pub connector: PathBuf,
+}
+
+/// Заметки Obsidian для нейросети — только чтение: поиск и чтение заметок
+/// хранилища (найденное уходит в нейросеть как часть разговора).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Obsidian {
+    pub enabled: bool,
+    /// Папка хранилища; пусто — найти по файлам заметок команд (папка с
+    /// `.obsidian` над ними).
+    pub vault: PathBuf,
+    /// Папки хранилища (относительно него), куда не заглядывать.
+    pub exclude: Vec<String>,
+}
+
+/// Папка-исключение: относительный путь внутри хранилища, без «..».
+pub fn valid_vault_folder(folder: &str) -> bool {
+    let path = std::path::Path::new(folder);
+    !folder.trim().is_empty()
+        && !folder.chars().any(char::is_control)
+        && path.is_relative()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 /// Справки из интернета для нейросети (погода, курсы валют): запрос уходит
@@ -736,6 +761,21 @@ impl Config {
             ),
         );
         check(
+            self.obsidian.vault.as_os_str().is_empty() || self.obsidian.vault.is_absolute(),
+            "obsidian.vault",
+            format!(
+                "«{}» — полный путь к папке хранилища Obsidian (или пусто)",
+                self.obsidian.vault.display()
+            ),
+        );
+        for folder in &self.obsidian.exclude {
+            check(
+                valid_vault_folder(folder),
+                "obsidian.exclude",
+                format!("«{folder}» — папка внутри хранилища, например 'Life/Здоровье'"),
+            );
+        }
+        check(
             valid_city(&self.search.city),
             "search.city",
             format!(
@@ -1118,6 +1158,29 @@ mod tests {
         ] {
             let err = load(Some(text)).unwrap_err();
             assert!(crate::error_chain(&err).contains(field), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn obsidian_is_off_by_default_and_paths_are_checked() {
+        let config = load(None).unwrap();
+        assert!(!config.obsidian.enabled);
+        assert!(config.obsidian.exclude.is_empty());
+        assert!(
+            load(Some(
+                "[obsidian]\nenabled = true\nvault = 'D:\\Заметки'\nexclude = ['Life/Здоровье']\n"
+            ))
+            .is_ok()
+        );
+        assert!(load(Some("[obsidian]\nenabled = true\n")).is_ok());
+        for (text, key) in [
+            ("[obsidian]\nvault = 'Заметки'\n", "obsidian.vault"),
+            ("[obsidian]\nexclude = ['..\\x']\n", "obsidian.exclude"),
+            ("[obsidian]\nexclude = ['C:\\x']\n", "obsidian.exclude"),
+            ("[obsidian]\nexclude = ['']\n", "obsidian.exclude"),
+        ] {
+            let err = load(Some(text)).unwrap_err();
+            assert!(crate::error_chain(&err).contains(key), "{text}: {err}");
         }
     }
 
