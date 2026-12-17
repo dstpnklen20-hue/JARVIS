@@ -1,4 +1,5 @@
-//! Значок в трее: индикатор состояния и меню «Пауза» / «Забыть разрешения» / «Выход».
+//! Значок в трее: индикатор состояния и меню «Пауза» / «Забыть разрешения» /
+//! «Перезапустить» / «Выход».
 //! Левый щелчок по значку открывает главное окно.
 //!
 //! Работает в главном потоке, где крутится цикл сообщений Windows.
@@ -96,6 +97,7 @@ pub enum MenuAction {
     ForgetPermissions,
     ReloadCommands,
     ToggleAutostart,
+    Restart,
     Quit,
 }
 
@@ -107,6 +109,7 @@ pub struct Tray {
     forget: MenuItem,
     reload: MenuItem,
     autostart: CheckMenuItem,
+    restart: MenuItem,
     quit: MenuItem,
     shown: Indicator,
 }
@@ -121,6 +124,7 @@ impl Tray {
             CheckMenuItem::new("Запускать при входе в Windows", true, autostart_on, None);
         let reload = MenuItem::new("Обновить команды", true, None);
         let forget = MenuItem::new("Забыть разрешения", true, None);
+        let restart = MenuItem::new("Перезапустить", true, None);
         let quit = MenuItem::new("Выход", true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -132,6 +136,7 @@ impl Tray {
             &forget,
             &autostart,
             &PredefinedMenuItem::separator(),
+            &restart,
             &quit,
         ])
         .context("не удалось создать меню трея")?;
@@ -152,6 +157,7 @@ impl Tray {
             reload,
             forget,
             autostart,
+            restart,
             quit,
             shown,
         })
@@ -210,6 +216,8 @@ impl Tray {
             Some(MenuAction::ForgetPermissions)
         } else if event.id == *self.autostart.id() {
             Some(MenuAction::ToggleAutostart)
+        } else if event.id == *self.restart.id() {
+            Some(MenuAction::Restart)
         } else if event.id == *self.quit.id() {
             Some(MenuAction::Quit)
         } else {

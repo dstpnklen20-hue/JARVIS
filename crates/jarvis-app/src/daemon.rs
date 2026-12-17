@@ -416,6 +416,10 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                 let _ = core_tx.send(CoreMsg::ReloadCommands);
             }
             Some(MenuAction::ToggleAutostart) => tray.set_autostart(autostart::toggle()),
+            Some(MenuAction::Restart) => match spawn_restart() {
+                Ok(()) => tracing::info!("перезапуск из меню значка"),
+                Err(e) => tracing::error!(error = %e, "перезапуск из меню значка не удался"),
+            },
             Some(MenuAction::Quit) => return ControlFlow::Break(()),
             None => {}
         }
