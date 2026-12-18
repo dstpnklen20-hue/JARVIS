@@ -325,6 +325,7 @@ pub fn ask_one(model_id: &str, model: &dyn LanguageModel, setup: &Setup, q: &Que
             system: &setup.system,
             tools: &setup.tools,
             messages: &messages,
+            answer_only: false,
         },
         &AtomicBool::new(false),
         &mut |_| {

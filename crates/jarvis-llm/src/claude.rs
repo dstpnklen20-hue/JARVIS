@@ -104,6 +104,9 @@ pub fn request_body(settings: &ClaudeSettings, request: &Request<'_>) -> Value {
             last.insert("cache_control".into(), json!({"type": "ephemeral"}));
         }
         body["tools"] = Value::Array(tools);
+        if request.answer_only {
+            body["tool_choice"] = json!({"type": "none"});
+        }
     }
     if settings.thinking == "between_tools" {
         body["thinking"] = json!({"type": "between_tools"});
@@ -269,6 +272,7 @@ mod tests {
                 system: "Ты — Джарвис.",
                 tools: &tools,
                 messages: &messages,
+                answer_only: false,
             },
         );
         assert_eq!(body["model"], "claude-sonnet-5-5");
@@ -277,6 +281,18 @@ mod tests {
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["fallbacks"], "default");
         assert_eq!(body["tools"][0]["name"], "run_command");
+        assert!(body.get("tool_choice").is_none());
+        let last = request_body(
+            &settings(),
+            &Request {
+                system: "s",
+                tools: &tools,
+                messages: &[],
+                answer_only: true,
+            },
+        );
+        assert_eq!(last["tool_choice"], json!({"type": "none"}));
+        assert_eq!(last["tools"], body["tools"], "кэш инструментов цел");
         assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
         assert!(tools[0].get("cache_control").is_none());
         // Адаптивные раздумья — по умолчанию, поле не шлём.
@@ -291,6 +307,7 @@ mod tests {
                 system: "x",
                 tools: &[],
                 messages: &messages,
+                answer_only: false,
             },
         );
         assert_eq!(off["thinking"]["type"], "between_tools");
@@ -317,6 +334,7 @@ mod tests {
                 system: "x",
                 tools: &[],
                 messages: &messages,
+                answer_only: false,
             },
         );
         let sent = body["messages"].as_array().unwrap();
@@ -337,6 +355,7 @@ mod tests {
                 system: "x",
                 tools: &[],
                 messages: &plain,
+                answer_only: false,
             },
         );
         assert_eq!(body["messages"][2]["content"][0]["text"], "три");

@@ -68,6 +68,7 @@ impl WithBackup {
         let system = request.system.to_owned();
         let tools = request.tools.to_vec();
         let messages = request.messages.to_vec();
+        let answer_only = request.answer_only;
         let spawned = std::thread::Builder::new()
             .name("jarvis-llm-main".into())
             .spawn(move || {
@@ -77,6 +78,7 @@ impl WithBackup {
                         system: &system,
                         tools: &tools,
                         messages: &messages,
+                        answer_only,
                     },
                     &stop,
                     &mut |piece| {
@@ -293,6 +295,7 @@ mod tests {
                 system: "",
                 tools: &[],
                 messages: &[],
+                answer_only: false,
             },
             cancel,
             &mut |p| heard.push_str(p),

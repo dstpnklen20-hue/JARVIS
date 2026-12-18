@@ -318,6 +318,7 @@ pub fn dream(
                 system: &system,
                 tools: &tools,
                 messages: &messages,
+                answer_only: false,
             },
             cancel,
             &mut |_| {},

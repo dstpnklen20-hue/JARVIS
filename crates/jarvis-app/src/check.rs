@@ -630,6 +630,7 @@ fn probe(model: &dyn LanguageModel) -> Result<(AssistantTurn, Duration), LlmErro
             system: PROBE_SYSTEM,
             tools: &[],
             messages: &messages,
+            answer_only: false,
         },
         &AtomicBool::new(false),
         &mut |_| {},

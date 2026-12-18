@@ -30,7 +30,7 @@ use jarvis_llm::tools::{
     memory_tool_definition, parse_call, parse_memory_call, tool_definition,
 };
 use jarvis_llm::{AssistantTurn, LanguageModel, LlmError, Request, ToolCall, persona};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::day_context;
 use crate::lookup::tiktak::{self, PlannerRequest};
@@ -42,9 +42,15 @@ use crate::resolver::{
 use crate::spend::{AnswerCost, Ledger, LimitLevel, Spend, limit_level, stamp};
 
 /// Больше справок на один вопрос — отказ («ответь по найденному»).
-pub const MAX_LOOKUPS: usize = 3;
-/// Больше запросов к модели на один вопрос — последний ход и есть ответ.
-pub const MAX_ROUNDS: usize = 4;
+pub const MAX_LOOKUPS: usize = 5;
+/// Из них обращений к сервисам (всё, кроме своих файлов — `Lookups::local`).
+pub const MAX_REMOTE_LOOKUPS: usize = 3;
+/// Запросов к модели на один вопрос; в последнем инструменты запрещены —
+/// она отвечает по уже найденному.
+pub const MAX_ROUNDS: usize = 6;
+/// Перед ходом без инструментов — вместе с результатами справок.
+const ANSWER_NOW: &str = "[Служебное от Джарвиса: справок в этом ответе больше не будет. \
+     Ответь пользователю сейчас по уже найденному; если чего-то не хватило — скажи прямо, чего.]";
 
 /// Что пошло не так — от этого зависит, что сказать.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +490,8 @@ fn worker(
                 let mut looked = Looked::default();
                 // Модель видела текст чужих сайтов (поиск) — см. `sort_calls`.
                 let mut searched = false;
+                // Ход без инструментов: справки кончились, нужен ответ.
+                let mut answer_only = false;
                 // Где в `text` начинается текст текущего хода.
                 let mut round_start: usize;
                 let ended: Result<AssistantTurn, Stop> = loop {
@@ -493,6 +501,7 @@ fn worker(
                         system: &system,
                         tools: &tools,
                         messages: &messages,
+                        answer_only,
                     };
                     let result = stream_round(
                         engine.as_ref(),
@@ -523,7 +532,7 @@ fn worker(
                     let wants = turn.tool_calls.iter().any(|c| lookups.handles(&c.name));
                     // Обрыв на max_tokens — вызов неполный: не продолжать.
                     let cut = turn.stop_reason == "max_tokens";
-                    if turn.refused() || !wants || cut || rounds + 1 >= MAX_ROUNDS {
+                    if turn.refused() || !wants || cut || answer_only {
                         break Ok(turn);
                     }
                     // Лимит кончился на этом ходе — справку не запрашивать.
@@ -546,8 +555,17 @@ fn worker(
                     };
                     searched |= turn.tool_calls.iter().any(|c| lookups.untrusted(&c.name));
                     pending.push(assistant_message(&turn));
-                    pending.push(results_message(&results));
                     rounds += 1;
+                    // После чужого текста команды и память всё равно не
+                    // выполняются — справки кончились, звать больше нечего.
+                    // Иначе инструменты остаются до последнего хода: вместе с
+                    // ответом о погоде модель может открыть ютуб.
+                    answer_only = rounds + 1 >= MAX_ROUNDS || (searched && looked.exhausted());
+                    let mut results = results_message(&results);
+                    if answer_only && let Some(content) = results["content"].as_array_mut() {
+                        content.push(json!({"type": "text", "text": ANSWER_NOW}));
+                    }
+                    pending.push(results);
                     // Следующий ход — новый текст: не слеплять с прошлым.
                     if !text.is_empty() && !text.ends_with(char::is_whitespace) {
                         text.push(' ');
@@ -728,7 +746,21 @@ fn record_spend(ledger: &mut Ledger, turn: &AssistantTurn, more: bool, events: &
 #[derive(Default)]
 struct Looked {
     notes: Vec<String>,
+    /// Сколько из них — обращения к сервисам.
+    remote: usize,
     private: bool,
+}
+
+impl Looked {
+    /// Можно ли ещё одну справку (`local` — из своих файлов).
+    fn allows(&self, local: bool) -> bool {
+        self.notes.len() < MAX_LOOKUPS && (local || self.remote < MAX_REMOTE_LOOKUPS)
+    }
+
+    /// Предел достигнут — хотя бы для сервисов.
+    fn exhausted(&self) -> bool {
+        !self.allows(false)
+    }
 }
 
 /// Справки, которые попросила модель в этом ходе; остальные вызовы хода —
@@ -769,11 +801,13 @@ fn run_lookups(
             ));
             continue;
         }
-        if looked.notes.len() >= MAX_LOOKUPS {
-            results.push(refuse(format!(
-                "Не выполнено: больше {MAX_LOOKUPS} справок на один вопрос нельзя — \
-                 ответь по уже полученному."
-            )));
+        let local = lookups.local(&call.name);
+        if !looked.allows(local) {
+            results.push(refuse(
+                "Не выполнено: предел справок на один вопрос исчерпан — ответь по уже \
+                 полученному."
+                    .into(),
+            ));
             continue;
         }
         events(BrainEvent::Looking {
@@ -795,6 +829,7 @@ fn run_lookups(
             return None;
         };
         looked.notes.push(lookup_note(&done.record));
+        looked.remote += usize::from(!local);
         looked.private |= lookups.private(&call.name);
         let text = if done.is_error {
             done.text
@@ -1299,6 +1334,7 @@ mod tests {
         seen: Seen,
         systems: Arc<Mutex<Vec<String>>>,
         tools: Arc<Mutex<Vec<usize>>>,
+        answer_only: Arc<Mutex<Vec<bool>>>,
     }
 
     impl LanguageModel for Scripted {
@@ -1311,6 +1347,7 @@ mod tests {
             self.seen.lock().unwrap().push(request.messages.to_vec());
             self.systems.lock().unwrap().push(request.system.to_owned());
             self.tools.lock().unwrap().push(request.tools.len());
+            self.answer_only.lock().unwrap().push(request.answer_only);
             let turn = self.turns.lock().unwrap().remove(0)?;
             // Текст — кусками, как в потоке.
             for piece in turn.text.split_inclusive(' ') {
@@ -1381,6 +1418,8 @@ mod tests {
         seen: Seen,
         systems: Arc<Mutex<Vec<String>>>,
         tools: Arc<Mutex<Vec<usize>>>,
+        /// Какие запросы были «ответь без инструментов».
+        answer_only: Arc<Mutex<Vec<bool>>>,
     }
 
     fn spawn_with(
@@ -1391,7 +1430,9 @@ mod tests {
             seen: Arc::new(Mutex::new(Vec::new())),
             systems: Arc::new(Mutex::new(Vec::new())),
             tools: Arc::new(Mutex::new(Vec::new())),
+            answer_only: Arc::new(Mutex::new(Vec::new())),
         };
+        let answer_only = Arc::clone(&probe.answer_only);
         let (seen, systems, tools) = (
             Arc::clone(&probe.seen),
             Arc::clone(&probe.systems),
@@ -1405,6 +1446,7 @@ mod tests {
                 seen: Arc::clone(&seen),
                 systems: Arc::clone(&systems),
                 tools: Arc::clone(&tools),
+                answer_only: Arc::clone(&answer_only),
             }) as Box<dyn LanguageModel>)
         });
         let (tx, rx) = mpsc::channel();
@@ -1787,6 +1829,9 @@ mod tests {
         fn private(&self, name: &str) -> bool {
             name == "notes_search"
         }
+        fn local(&self, name: &str) -> bool {
+            name == "notes_search"
+        }
         fn sends_out(&self, name: &str) -> bool {
             name == "web_search"
         }
@@ -1957,8 +2002,51 @@ mod tests {
             matches!(result, Err(Failure::Other(_))),
             "модель так и не ответила — честный сбой, а не молчание"
         );
-        assert_eq!(calls.lock().unwrap().len(), MAX_LOOKUPS);
+        assert_eq!(calls.lock().unwrap().len(), MAX_REMOTE_LOOKUPS);
         assert_eq!(probe.seen.lock().unwrap().len(), MAX_ROUNDS);
+        // Инструменты остаются до последнего хода: текст не чужой, вместе с
+        // ответом о погоде модель вправе вызвать команду.
+        let mut only = vec![false; MAX_ROUNDS];
+        only[MAX_ROUNDS - 1] = true;
+        assert_eq!(*probe.answer_only.lock().unwrap(), only);
+    }
+
+    /// Ход со справкой `name`.
+    fn lookup_turn(name: &str, id: &str) -> AssistantTurn {
+        let mut t = weather_turn("", id);
+        t.tool_calls[0].name = name.into();
+        t.blocks[1]["name"] = json!(name);
+        t
+    }
+
+    #[test]
+    fn exhausted_lookups_end_with_an_answer_from_what_was_found() {
+        // Случай пользователя 2026-12-18: поиск по заметкам раз за разом, предел —
+        // и вместо ответа «не удалось». Своих файлов — до MAX_LOOKUPS, поиска в
+        // интернете — до MAX_REMOTE_LOOKUPS; следующий ход — только ответ.
+        for (name, limit) in [
+            ("notes_search", MAX_LOOKUPS),
+            ("web_search", MAX_REMOTE_LOOKUPS),
+        ] {
+            let (lookups, calls) = FakeLookups::answering(Ok("данные"));
+            let mut turns: Vec<_> = (0..limit)
+                .map(|i| Ok(lookup_turn(name, &format!("n{i}"))))
+                .collect();
+            turns.push(Ok(turn("Вот что нашлось, сэр.", &[])));
+            let (brain, rx, probe) = spawn_with(turns, with_lookups(lookups));
+            brain.ask(1, "сколько нужно диорита?".into(), None);
+            let (sentences, result) = collect(&rx);
+            assert_eq!(sentences, ["Вот что нашлось, сэр."], "{name}");
+            assert!(result.is_ok(), "{name}: {result:?}");
+            assert_eq!(calls.lock().unwrap().len(), limit, "{name}");
+            let mut only = vec![false; limit + 1];
+            only[limit] = true;
+            assert_eq!(*probe.answer_only.lock().unwrap(), only, "{name}");
+            let seen = probe.seen.lock().unwrap();
+            let last = seen[limit].last().unwrap()["content"].as_array().unwrap();
+            assert_eq!(last[0]["type"], "tool_result", "сначала результаты");
+            assert_eq!(last[1]["text"], ANSWER_NOW);
+        }
     }
 
     #[test]

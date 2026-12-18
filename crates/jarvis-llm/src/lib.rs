@@ -33,6 +33,10 @@ pub struct Request<'a> {
     pub system: &'a str,
     pub tools: &'a [Value],
     pub messages: &'a [Value],
+    /// Ответить словами, инструменты не вызывать (`tool_choice: none`).
+    /// Сами инструменты остаются в запросе: их требует история с вызовами,
+    /// и их кэш не теряется.
+    pub answer_only: bool,
 }
 
 /// Сменный движок языковой модели.

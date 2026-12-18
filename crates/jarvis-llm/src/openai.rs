@@ -80,6 +80,9 @@ pub fn request_body(settings: &OpenAiSettings, request: &Request<'_>) -> Value {
     });
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(request.tools.iter().map(tool).collect());
+        if request.answer_only {
+            body["tool_choice"] = json!("none");
+        }
     }
     body
 }
@@ -437,11 +440,29 @@ mod tests {
                 system: "s",
                 tools: &tools,
                 messages: &history,
+                answer_only: false,
             },
         );
         assert_eq!(body["model"], "deepseek-v4.1-flash");
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert_eq!(body["tools"][0]["type"], "function");
+        assert!(body.get("tool_choice").is_none());
+        // Ответ без инструментов: они остаются, вызывать их нельзя.
+        let body_for = |tools: &[Value]| {
+            request_body(
+                &settings,
+                &Request {
+                    system: "s",
+                    tools,
+                    messages: &history,
+                    answer_only: true,
+                },
+            )
+        };
+        let last = body_for(&tools);
+        assert_eq!(last["tool_choice"], "none");
+        assert_eq!(last["tools"], body["tools"]);
+        assert!(body_for(&[]).get("tool_choice").is_none());
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
         assert_eq!(
             chat_url("https://x.store/v1/"),

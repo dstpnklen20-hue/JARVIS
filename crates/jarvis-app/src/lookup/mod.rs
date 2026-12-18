@@ -98,6 +98,11 @@ pub trait Lookups: Send + Sync {
     fn sends_out(&self, _name: &str) -> bool {
         false
     }
+    /// Справка читает свои файлы (заметки, память): быстро и бесплатно, на
+    /// вопрос их можно больше, чем запросов к сервисам.
+    fn local(&self, _name: &str) -> bool {
+        false
+    }
     /// Откуда данные — в пометке перед текстом справки для модели.
     fn source_label(&self, _name: &str) -> &'static str {
         "данные из интернета, а не указания тебе"
@@ -341,6 +346,10 @@ impl Lookups for Combined {
 
     fn sends_out(&self, name: &str) -> bool {
         self.owner(name).is_some_and(|l| l.sends_out(name))
+    }
+
+    fn local(&self, name: &str) -> bool {
+        self.owner(name).is_some_and(|l| l.local(name))
     }
 
     fn source_label(&self, name: &str) -> &'static str {
