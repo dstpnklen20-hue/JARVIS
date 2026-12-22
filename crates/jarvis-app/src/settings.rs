@@ -72,7 +72,24 @@ pub struct SettingsForm {
     pub obsidian_vault: String,
     /// Папки-исключения через точку с запятой (`[obsidian] exclude`).
     pub obsidian_exclude: String,
+    /// Основа характера (`[character] base`).
+    pub character: String,
+    /// Ирония и теплота, 0–10.
+    pub irony: u32,
+    pub warmth: u32,
+    /// Настроение меняется (`[character] mood`).
+    pub mood: bool,
+    /// Сам заговаривает (`[character] initiative`).
+    pub initiative: bool,
 }
+
+/// Основы характера для окна.
+const CHARACTER_LABELS: [(&str, &str); 4] = [
+    ("butler", "Ироничный британский дворецкий"),
+    ("business", "Деловой, без шуток"),
+    ("friendly", "Дружелюбный"),
+    ("sarcastic", "Язвительный (подкалывает, но не грубит)"),
+];
 
 /// Самопроверка при запуске: варианты для окна.
 const STARTUP_REPORT_LABELS: [(&str, &str); 3] = [
@@ -217,7 +234,7 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
     );
     let has_key = matches!(jarvis_llm::secrets::api_key(), Ok(Some(_)));
     let has_search_key = matches!(jarvis_llm::secrets::search_key(), Ok(Some(_)));
-    json!({ "settings": {
+    let mut out = json!({ "settings": {
         "mics": mics,
         "mic": mic,
         "packs": packs,
@@ -263,7 +280,19 @@ pub fn settings_json(root: &Path, config: &Config, devices: &[String], autostart
         "obsidian": config.obsidian.enabled,
         "obsidian_vault": config.obsidian.vault.to_string_lossy(),
         "obsidian_exclude": config.obsidian.exclude.join("; "),
-    }})
+    }});
+    // Отдельно: в одном json! не помещается (предел вложенности макроса).
+    let settings = &mut out["settings"];
+    settings["character"] = json!(config.character.base);
+    settings["irony"] = json!(config.character.irony);
+    settings["warmth"] = json!(config.character.warmth);
+    settings["mood"] = json!(config.character.mood);
+    settings["initiative"] = json!(config.character.initiative);
+    settings["characters"] = CHARACTER_LABELS
+        .iter()
+        .map(|(value, label)| json!({ "value": value, "label": label }))
+        .collect();
+    out
 }
 
 /// Сохранить изменённое в user.toml; вернуть, что изменилось (для окна).
@@ -556,6 +585,39 @@ fn apply(
         set(&mut doc, "obsidian", "enabled", form.obsidian.into())?;
         changed.push("заметки Obsidian");
     }
+    if form.character != config.character.base {
+        if !jarvis_core::config::CHARACTER_BASES.contains(&form.character.as_str()) {
+            return Err(unknown("характер", &form.character));
+        }
+        set(
+            &mut doc,
+            "character",
+            "base",
+            form.character.as_str().into(),
+        )?;
+        changed.push("характер");
+    }
+    let max = jarvis_core::config::CHARACTER_LEVEL_MAX;
+    for (value, current, key, name) in [
+        (form.irony, config.character.irony, "irony", "ирония"),
+        (form.warmth, config.character.warmth, "warmth", "теплота"),
+    ] {
+        if value != current {
+            if value > max {
+                return Err(unknown(name, &value.to_string()));
+            }
+            set(&mut doc, "character", key, i64::from(value).into())?;
+            changed.push(name);
+        }
+    }
+    if form.mood != config.character.mood {
+        set(&mut doc, "character", "mood", form.mood.into())?;
+        changed.push("настроение");
+    }
+    if form.initiative != config.character.initiative {
+        set(&mut doc, "character", "initiative", form.initiative.into())?;
+        changed.push("заговаривать первым");
+    }
     Ok((doc.to_string(), changed))
 }
 
@@ -706,6 +768,43 @@ mod tests {
             obsidian: config.obsidian.enabled,
             obsidian_vault: config.obsidian.vault.to_string_lossy().into_owned(),
             obsidian_exclude: config.obsidian.exclude.join("; "),
+            character: config.character.base.clone(),
+            irony: config.character.irony,
+            warmth: config.character.warmth,
+            mood: config.character.mood,
+            initiative: config.character.initiative,
+        }
+    }
+
+    #[test]
+    fn character_is_written_and_checked() {
+        let cfg = config("");
+        let mut f = form(&cfg);
+        f.character = "sarcastic".into();
+        f.irony = 8;
+        f.mood = false;
+        f.initiative = false;
+        let (text, changed) = apply("", &cfg, &f).unwrap();
+        assert_eq!(
+            changed,
+            ["характер", "ирония", "настроение", "заговаривать первым"]
+        );
+        let saved = config(&text);
+        assert_eq!(saved.character.base, "sarcastic");
+        assert_eq!((saved.character.irony, saved.character.warmth), (8, 5));
+        assert!(!saved.character.mood);
+        assert!(!saved.character.initiative);
+        for bad in [
+            SettingsForm {
+                character: "pirate".into(),
+                ..form(&cfg)
+            },
+            SettingsForm {
+                warmth: 11,
+                ..form(&cfg)
+            },
+        ] {
+            assert!(apply("", &cfg, &bad).is_err());
         }
     }
 

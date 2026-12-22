@@ -455,6 +455,10 @@ fn action_table(action: &SimpleAction) -> Table {
 fn media_name(op: MediaOp) -> &'static str {
     match op {
         MediaOp::PlayPause => "play_pause",
+        MediaOp::Pause => "pause",
+        MediaOp::Play => "play",
+        MediaOp::PlayVideo => "play_video",
+        MediaOp::PlayMusic => "play_music",
         MediaOp::Next => "next",
         MediaOp::Previous => "previous",
         MediaOp::Stop => "stop",

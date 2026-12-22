@@ -217,6 +217,8 @@ pub struct WindowModel {
     pub timers: Vec<Timer>,
     /// Расход на нейросеть за сегодня — в строке «Нейросети».
     pub llm_spend: Option<String>,
+    /// Настроение Джарвиса («бодрое») — там же; `None` — без настроения.
+    pub mood: Option<String>,
     /// Тихий режим — в строке «Микрофон».
     pub quiet: bool,
     /// Панель задачи изменилась, а окну ещё не отправлена (не чаще
@@ -238,6 +240,7 @@ impl Default for WindowModel {
             task: None,
             timers: Vec::new(),
             llm_spend: None,
+            mood: None,
             quiet: false,
             task_dirty: false,
             task_due: Instant::now(),
@@ -260,7 +263,7 @@ impl WindowModel {
             "heard": self.heard,
             "status": {
                 "mic": self.mic_status(),
-                "ai": ai_status(config, self.llm_spend.as_deref()),
+                "ai": ai_status(config, self.llm_spend.as_deref(), self.mood.as_deref()),
                 "res": self.resources(),
             },
             "task": self.task_json(Instant::now()),
@@ -600,7 +603,7 @@ fn problem_text(indicator: &Indicator) -> Value {
 
 /// «Нейросети»: распознавание всегда; Claude — включён ли и есть ли ключ.
 /// `spend` — расход за сегодня («сегодня $0.034»).
-pub fn ai_status(config: &Config, spend: Option<&str>) -> Value {
+pub fn ai_status(config: &Config, spend: Option<&str>, mood: Option<&str>) -> Value {
     let llm = &config.llm;
     if !llm.enabled {
         return json!({ "level": "ok", "text": "Zipformer · Claude выключен" });
@@ -608,10 +611,13 @@ pub fn ai_status(config: &Config, spend: Option<&str>) -> Value {
     let model = model_title(&llm.model);
     match jarvis_llm::secrets::api_key() {
         Ok(Some(_)) => {
-            let text = match spend {
+            let mut text = match spend {
                 Some(spend) => format!("Zipformer · {model} · {spend}"),
                 None => format!("Zipformer · {model}"),
             };
+            if let Some(mood) = mood {
+                text.push_str(&format!(" · настроение: {mood}"));
+            }
             json!({ "level": "ok", "text": text })
         }
         Ok(None) => json!({ "level": "warn", "text": format!("Zipformer · {model}: нет ключа") }),
@@ -728,7 +734,7 @@ mod tests {
     fn form_messages_reach_forms_without_type_field() {
         // Формы запрещают лишние поля: тег сообщения не должен в них попасть.
         let msg: PageMsg = serde_json::from_str(
-            r#"{"type":"settings","mic":"default","pack":"jarvis","tts":"dmitri","volume":100,"llm":true,"show_window":true,"follow_up_secs":12,"emergency_stop":"Ctrl+Alt+F12","dry_run":false,"greet":true,"startup_report":"always","share_window":false,"model":"claude-sonnet-5-5","backup_model":"","server":"","openai_server":"","price_factor":1,"rub_per_usd":95,"daily_limit":0,"voice_check":true,"threshold":"auto","search":false,"city":"","tiktak":false,"tiktak_connector":"","obsidian":false,"obsidian_vault":"","obsidian_exclude":""}"#,
+            r#"{"type":"settings","mic":"default","pack":"jarvis","tts":"dmitri","volume":100,"llm":true,"show_window":true,"follow_up_secs":12,"emergency_stop":"Ctrl+Alt+F12","dry_run":false,"greet":true,"startup_report":"always","share_window":false,"model":"claude-sonnet-5-5","backup_model":"","server":"","openai_server":"","price_factor":1,"rub_per_usd":95,"daily_limit":0,"voice_check":true,"threshold":"auto","search":false,"city":"","tiktak":false,"tiktak_connector":"","obsidian":false,"obsidian_vault":"","obsidian_exclude":"","character":"butler","irony":5,"warmth":5,"mood":true,"initiative":true}"#,
         )
         .unwrap();
         let PageMsg::Settings(values) = msg else {

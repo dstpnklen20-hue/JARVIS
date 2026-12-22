@@ -52,6 +52,7 @@ pub struct Config {
     pub search: Search,
     pub tiktak: Tiktak,
     pub obsidian: Obsidian,
+    pub character: Character,
     pub logging: Logging,
     pub paths: Paths,
     /// Каталог моделей посредника (`config/models.toml`) — не раздел
@@ -323,6 +324,27 @@ pub struct Obsidian {
     pub vault: PathBuf,
     /// Папки хранилища (относительно него), куда не заглядывать.
     pub exclude: Vec<String>,
+}
+
+/// Основы характера (`[character] base`).
+pub const CHARACTER_BASES: [&str; 4] = ["butler", "business", "friendly", "sarcastic"];
+/// Ирония и теплота характера.
+pub const CHARACTER_LEVEL_MAX: u32 = 10;
+
+/// Характер Джарвиса: тон ответов нейросети (не дела).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Character {
+    /// Одна из [`CHARACTER_BASES`].
+    pub base: String,
+    /// 0–10.
+    pub irony: u32,
+    /// 0–10.
+    pub warmth: u32,
+    /// Настроение меняется со временем и от разговоров.
+    pub mood: bool,
+    /// Сам заговаривает: вернулся к компьютеру, давно не разговаривали.
+    pub initiative: bool,
 }
 
 /// Папка-исключение: относительный путь внутри хранилища, без «..».
@@ -761,6 +783,25 @@ impl Config {
             ),
         );
         check(
+            CHARACTER_BASES.contains(&self.character.base.as_str()),
+            "character.base",
+            format!(
+                "«{}» — одна из основ: {}",
+                self.character.base,
+                CHARACTER_BASES.join(", ")
+            ),
+        );
+        for (value, key) in [
+            (self.character.irony, "character.irony"),
+            (self.character.warmth, "character.warmth"),
+        ] {
+            check(
+                value <= CHARACTER_LEVEL_MAX,
+                key,
+                format!("{value} — от 0 до {CHARACTER_LEVEL_MAX}"),
+            );
+        }
+        check(
             self.obsidian.vault.as_os_str().is_empty() || self.obsidian.vault.is_absolute(),
             "obsidian.vault",
             format!(
@@ -1181,6 +1222,22 @@ mod tests {
         ] {
             let err = load(Some(text)).unwrap_err();
             assert!(crate::error_chain(&err).contains(key), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn character_defaults_and_checks() {
+        let config = load(None).unwrap();
+        assert_eq!(config.character.base, "butler");
+        assert!(config.character.mood);
+        assert!(config.character.initiative);
+        for (text, key) in [
+            ("[character]\nbase = 'pirate'\n", "character.base"),
+            ("[character]\nirony = 11\n", "character.irony"),
+            ("[character]\nwarmth = 42\n", "character.warmth"),
+        ] {
+            let err = load(Some(text)).unwrap_err();
+            assert!(crate::error_chain(&err).contains(key), "{text}");
         }
     }
 

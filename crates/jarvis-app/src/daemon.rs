@@ -257,6 +257,18 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                         let ai = crate::main_window::ai_status(
                             &window_config,
                             model.llm_spend.as_deref(),
+                            model.mood.as_deref(),
+                        );
+                        w.update(&json!({ "status": { "ai": ai } }));
+                    }
+                }
+                UiMsg::Mood(mood) => {
+                    model.mood = mood;
+                    if let Some(w) = &window {
+                        let ai = crate::main_window::ai_status(
+                            &window_config,
+                            model.llm_spend.as_deref(),
+                            model.mood.as_deref(),
                         );
                         w.update(&json!({ "status": { "ai": ai } }));
                     }
@@ -289,7 +301,7 @@ pub fn run(root: &Path, config: Config, restart: bool) -> anyhow::Result<()> {
                     PageMsg::Autostart { on } => tray.set_autostart(autostart::set(on)),
                     PageMsg::ApiKey { key } => {
                         let note = save_api_key(&key);
-                        w.update(&json!({ "key_note": note, "status": { "ai": crate::main_window::ai_status(&window_config, model.llm_spend.as_deref()) } }));
+                        w.update(&json!({ "key_note": note, "status": { "ai": crate::main_window::ai_status(&window_config, model.llm_spend.as_deref(), model.mood.as_deref()) } }));
                     }
                     PageMsg::SearchKey { key } => {
                         w.update(&json!({ "search_key_note": save_search_key(&key) }));

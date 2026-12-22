@@ -18,6 +18,7 @@ raw-window-handle.workspace = true
 # браузера (UI Automation), уведомления Windows (WinRT); версия та же, что уже тянет cpal.
 windows = { workspace = true, features = [
     "Data_Xml_Dom",
+    "Media_Control",
     "UI_Notifications",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
@@ -45,6 +46,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls",

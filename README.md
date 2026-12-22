@@ -486,7 +486,9 @@ url = "https://www.youtube.com"
 # Счётчик уведомлений в начале заголовка («(98) YouTube») учитывать не нужно.
 find_tab = ["* - YouTube", "YouTube"]
 
-# Мультимедиа: play_pause, next, previous, stop, volume_up, volume_down, volume_set, mute
+# Мультимедиа: pause (только то, что играет), play / play_video / play_music (продолжить;
+# мессенджеры — никогда), play_pause (клавиша — плеер выбирает Windows), next, previous,
+# stop, volume_up, volume_down, volume_set, mute
 [command.action]
 type = "media"
 operation = "volume_up"

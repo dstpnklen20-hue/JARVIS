@@ -1,7 +1,7 @@
 //! Ядро: автомат состояний, команды, разрешения, журнал, звук ответа.
 //! Работает в потоке `jarvis-core`; события приходят через канал.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -278,6 +278,71 @@ const LLM_CONTINUE: Duration = Duration::from_secs(45);
 /// Не ответ на вопрос нейросети, а шум или слово-паразит.
 const NOT_A_REPLY: &[&str] = &["а", "ну", "э", "эм", "м", "о", "и"];
 
+/// Фраза кончилась на предлоге или союзе («…завтра в», «…и») — человек
+/// задумался, а не договорил: столько ждём продолжения (меньше
+/// `SPEAKING_GRACE`, чтобы ожидание команды не кончилось раньше).
+const PHRASE_HOLD: Duration = Duration::from_millis(2000);
+/// Слова, на которых фраза не кончается.
+const HANGING_WORDS: &[&str] = &[
+    "и",
+    "а",
+    "но",
+    "или",
+    "либо",
+    "что",
+    "чтобы",
+    "про",
+    "на",
+    "в",
+    "во",
+    "с",
+    "со",
+    "к",
+    "ко",
+    "по",
+    "о",
+    "об",
+    "обо",
+    "для",
+    "от",
+    "из",
+    "за",
+    "у",
+    "до",
+    "без",
+    "над",
+    "под",
+    "при",
+    "через",
+    "между",
+    "перед",
+    "после",
+    "около",
+];
+
+/// Фраза оборвана на служебном слове (см. [`HANGING_WORDS`]).
+fn hangs(text: &str) -> bool {
+    let words = jarvis_audio::wake::normalize_words(text);
+    words.len() >= 2
+        && words
+            .last()
+            .is_some_and(|w| HANGING_WORDS.contains(&w.as_str()))
+}
+
+/// Как часто пересчитывать настроение для окна (оно меняется и со временем).
+const MOOD_CHECK_EVERY: Duration = Duration::from_secs(300);
+/// Как часто проверять, не пора ли заговорить самому.
+const INITIATIVE_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Играет музыка или идёт звонок — следующая проверка не раньше чем через
+/// столько (к `INITIATIVE_CHECK_EVERY`).
+const INITIATIVE_BUSY_PAUSE: Duration = Duration::from_secs(9 * 60);
+
+/// Оборванная фраза, ждущая продолжения ([`PHRASE_HOLD`]).
+struct HeldPhrase {
+    text: String,
+    until: Instant,
+}
+
 /// Текущий ответ нейросети.
 struct AnswerTurn {
     generation: u64,
@@ -300,6 +365,8 @@ struct AnswerTurn {
     commands: Vec<CommandRequest>,
     memory: Vec<MemoryRequest>,
     planner: Vec<PlannerRequest>,
+    /// Джарвис заговорил сам: сбой — молча, просьбы о командах не выполнять.
+    initiative: bool,
 }
 
 /// Откуда аварийная остановка.
@@ -575,6 +642,8 @@ pub struct Core {
     /// Последний ответ нейросети кончился вопросом, и с тех пор не было ни
     /// команды, ни ответа на вопрос-разрешение.
     llm_asked: bool,
+    /// Фраза, оборванная на предлоге или союзе: продолжение склеится с ней.
+    held: Option<HeldPhrase>,
     /// «Джарвис» прозвучал, первой фразы после него ещё не было.
     after_wake: bool,
     /// Идёт диктовка в заметку («запиши идею» → «Слушаю, сэр»).
@@ -617,6 +686,14 @@ pub struct Core {
     llm_tool: RefCell<Option<String>>,
     /// Голосовые команды последних минут — в сведения вопроса нейросети.
     recent_commands: RefCell<RecentCommands>,
+    /// Настроение Джарвиса (`[character] mood`, нужна нейросеть).
+    mood: RefCell<Option<jarvis_app::character::MoodKeeper>>,
+    /// Что показано в окне и когда проверялось.
+    mood_shown: Cell<Option<&'static str>>,
+    mood_checked: Cell<Option<Instant>>,
+    /// Инициатива (`[character] initiative`, нужна нейросеть) и когда проверялась.
+    initiative: Option<jarvis_app::initiative::Initiative>,
+    initiative_checked: Instant,
     /// Окно с вопросом и ответом (`llm.show_window`) и когда его закрыть.
     text_window: Option<AnswerWindow>,
     text_window_close_at: Option<Instant>,
@@ -774,6 +851,7 @@ impl Core {
             llm_generation: 0,
             llm_answered: None,
             llm_asked: false,
+            held: None,
             after_wake: false,
             dictation: None,
             last_utterance: None,
@@ -794,6 +872,16 @@ impl Core {
             limit_warned: None,
             llm_tool: RefCell::new(None),
             recent_commands: RefCell::new(RecentCommands::default()),
+            mood: RefCell::new(
+                (p.config.llm.enabled && p.config.character.mood).then(|| {
+                    jarvis_app::character::MoodKeeper::open(&p.data_dir.join("mood.json"))
+                }),
+            ),
+            mood_shown: Cell::new(None),
+            mood_checked: Cell::new(None),
+            initiative: (p.config.llm.enabled && p.config.character.initiative)
+                .then(jarvis_app::initiative::Initiative::default),
+            initiative_checked: Instant::now(),
             text_window: None,
             text_window_close_at: None,
             claude: None,
@@ -876,6 +964,18 @@ impl Core {
             let score = self.early_score();
             self.command(id, String::new(), score, SlotValues::new(), now);
         }
+        self.tick_held(now);
+        if self
+            .mood_checked
+            .get()
+            .is_none_or(|at| now.duration_since(at) >= MOOD_CHECK_EVERY)
+        {
+            self.show_mood();
+            // Запись — здесь, а не на каждой фразе: не задерживает команды.
+            if let Some(mood) = self.mood.borrow_mut().as_mut() {
+                mood.flush();
+            }
+        }
         self.tick_answer(now);
         self.next_llm_command(now);
         self.tick_dictation(now);
@@ -884,6 +984,7 @@ impl Core {
         self.tick_startup(now);
         self.tick_mic_notice();
         self.tick_sleep(now);
+        self.tick_initiative(now);
         if self.text_window_close_at.is_some_and(|at| now >= at) {
             self.text_window_close_at = None;
             if let Some(window) = self.text_window.take() {
@@ -1017,6 +1118,30 @@ impl Core {
         }
     }
 
+    /// Продолжения оборванной фразы не было — понять её как есть.
+    fn tick_held(&mut self, now: Instant) {
+        if self.held.as_ref().is_none_or(|h| now < h.until) {
+            return;
+        }
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        if !self.state.accepts_commands() {
+            return;
+        }
+        tracing::info!(text = %held.text, "продолжения не было — понимаю фразу как есть");
+        let best = match self.resolver.resolve(&held.text) {
+            Resolution::NotUnderstood { best } => best,
+            _ => None,
+        };
+        if self.wants_llm(&held.text) {
+            self.ask_llm(&held.text, best, now);
+        } else {
+            tracing::info!(?best, "не понял");
+            self.apply(Event::NotUnderstood);
+        }
+    }
+
     fn on_wake(&mut self, wake: WakeEvent) {
         // Диктовка и «Запускаю, сэр?»: «Джарвис» — часть сказанного (указание
         // Джарвису в задаче Клоду, «Джарвис, да»), а не новый разговор — без
@@ -1029,6 +1154,24 @@ impl Core {
         {
             tracing::info!(heard = %wake.heard, "«Джарвис» внутри диктовки — не прерываю");
             return;
+        }
+        // Джарвис собрался заговорить сам, но ещё молчит — человек позвал
+        // первым: его слово важнее.
+        if self
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.initiative && !a.spoken && !a.text_arrived)
+        {
+            tracing::info!("инициатива отменена: позвали первым");
+            if let Some(brain) = &self.brain {
+                brain.cancel();
+            }
+            self.answer = None;
+            self.pipeline.set_barge_in(false);
+            if let Some(window) = self.text_window.take() {
+                window.close();
+            }
+            self.apply(Event::InitiativeDropped);
         }
         let answering = matches!(
             self.state,
@@ -1047,6 +1190,7 @@ impl Core {
             self.refresh_canon();
             self.after_wake = true;
             self.wake_utterance = None;
+            self.held = None;
             // Пока человек договаривает команду, голос успеет загрузиться —
             // вдруг понадобится вопрос-разрешение с подробностями.
             if let Some(speech) = &self.speech
@@ -1080,7 +1224,7 @@ impl Core {
             t.text = self.resolver.strip_wake_lead(&t.text);
         }
         let now = Instant::now();
-        let resolution = self.resolver.resolve(&t.text);
+        let mut resolution = self.resolver.resolve(&t.text);
 
         // «Стоп» — в любом активном состоянии, даже во время вопроса и действия.
         // По частичному тексту — только точное слово: «сто…» ещё может
@@ -1151,10 +1295,15 @@ impl Core {
             if !t.text.trim().is_empty() {
                 self.send_ui(UiMsg::Heard(t.text.clone()));
                 self.apply(Event::UserSpeaking);
+                // Продолжение оборванной фразы ещё звучит — ждать его конца.
+                if let Some(held) = &mut self.held {
+                    held.until = held.until.max(now + PHRASE_HOLD);
+                }
             }
             // Ответ на вопрос — только по итогу фразы: короткое «кс» по началу
             // фразы не отличить, а чужая команда не должна сработать раньше ответа.
-            if self.choice.is_some() {
+            // Так же — продолжение оборванной фразы: решать по склеенной.
+            if self.choice.is_some() || self.held.is_some() {
                 return;
             }
             let instant = self.resolver.instant(&t.text, &resolution);
@@ -1185,6 +1334,15 @@ impl Core {
             self.choice = None;
             self.command(id, t.text, score, SlotValues::new(), now);
             return;
+        }
+        // Продолжение фразы, оборванной на «…завтра в»: склеить и понять заново
+        // (и команду: «поставь таймер на» + «пять минут»).
+        if !t.text.trim().is_empty()
+            && let Some(held) = self.held.take()
+        {
+            t.text = format!("{} {}", held.text, t.text);
+            resolution = self.resolver.resolve(&t.text);
+            tracing::info!(text = %t.text, "продолжение оборванной фразы");
         }
         tracing::info!(text = %t.text, ?resolution, "фраза");
         match resolution {
@@ -1224,6 +1382,17 @@ impl Core {
                 self.clarifying = false;
             }
             Resolution::NotUnderstood { best } => {
+                if hangs(&t.text)
+                    && (matches!(self.state, State::Listening { .. }) || self.wants_llm(&t.text))
+                {
+                    tracing::info!(text = %t.text, "фраза оборвана на служебном слове — жду продолжения");
+                    self.held = Some(HeldPhrase {
+                        text: t.text,
+                        until: now + PHRASE_HOLD,
+                    });
+                    self.apply(Event::UserSpeaking);
+                    return;
+                }
                 if self.wants_llm(&t.text) {
                     self.ask_llm(&t.text, best, now);
                     return;
@@ -1243,6 +1412,11 @@ impl Core {
 
     fn command(&mut self, id: String, text: String, score: f32, slots: SlotValues, at: Instant) {
         self.early.clear();
+        self.held = None;
+        // Команда, которую попросила нейросеть, — не слова пользователя.
+        if self.llm_tool.borrow().is_none() {
+            self.mood_user(&text);
+        }
         // Команда — значит, вопрос нейросети уже не ждёт ответа.
         self.llm_asked = false;
         self.last_activity = Instant::now();
@@ -2784,12 +2958,13 @@ impl Core {
         self.last_activity = now;
         self.llm_asked = false;
         let question = self.resolver.strip_wake(text);
+        self.mood_user(&question);
         if self.memory.is_some() && self.memory_day != Some(local_now().date()) {
             self.send_memory_block();
         }
-        let Some(brain) = &self.brain else {
+        if self.brain.is_none() {
             return;
-        };
+        }
         self.llm_generation += 1;
         let generation = self.llm_generation;
         // Окно — до того, как появится окно ответа (оно фокус не берёт, но
@@ -2835,19 +3010,42 @@ impl Core {
             near = ?near.as_ref().map(|(_, id, score)| (id, score)),
             "вопрос нейросети"
         );
-        brain.ask(generation, question.clone(), Some(context));
+        self.begin_answer(generation, question.clone(), question, context, false, now);
+        self.apply(Event::Question);
+        // Ответ бывает длинным — «стоп» должен слышаться и пока Джарвис говорит.
+        self.pipeline.set_barge_in(true);
+    }
+
+    /// Отправить вопрос нейросети и завести ход ответа. `shown` — что показать
+    /// в окне и в журнале, `prompt` — что уходит модели.
+    fn begin_answer(
+        &mut self,
+        generation: u64,
+        shown: String,
+        prompt: String,
+        context: String,
+        initiative: bool,
+        now: Instant,
+    ) {
+        let Some(brain) = &self.brain else {
+            return;
+        };
+        // Настроение — в подсказку, если разговор начнётся заново.
+        brain.set_mood(self.mood.borrow().as_ref().map(|m| m.mood().prompt_line()));
+        brain.ask(generation, prompt, Some(context));
         if let Some(speech) = &self.speech {
             speech.prepare();
         }
-        self.show_answer_text(&question, "", AnswerStatus::Thinking);
+        self.show_answer_text(&shown, "", AnswerStatus::Thinking);
         self.answer = Some(AnswerTurn {
             generation,
-            question,
+            question: shown,
             asked: now,
             queue: SpeechQueue::default(),
             next_sentence: SENTENCE_ID_BASE,
             spoken: false,
-            cue_played: false,
+            // Сам заговорил — «Секунду, сэр» ни к чему: его никто не ждёт.
+            cue_played: initiative,
             text_arrived: false,
             answer_started: false,
             asks: false,
@@ -2856,9 +3054,85 @@ impl Core {
             commands: Vec::new(),
             memory: Vec::new(),
             planner: Vec::new(),
+            initiative,
         });
-        self.apply(Event::Question);
-        // Ответ бывает длинным — «стоп» должен слышаться и пока Джарвис говорит.
+    }
+
+    /// Не пора ли заговорить самому ([`jarvis_app::initiative`]). Только когда
+    /// Джарвис ничем не занят, не в тихом режиме и лимит не исчерпан.
+    fn tick_initiative(&mut self, now: Instant) {
+        if self.initiative.is_none()
+            || now.duration_since(self.initiative_checked) < INITIATIVE_CHECK_EVERY
+        {
+            return;
+        }
+        self.initiative_checked = now;
+        // Простой клавиатуры читается на каждой проверке: иначе «вернулся»
+        // не отличить от «и не уходил».
+        let Some(input_idle) = jarvis_platform::user_idle() else {
+            return;
+        };
+        let free = self.state == State::Idle
+            && !self.quiet
+            && self.brain.is_some()
+            && self.speech_ready
+            && self.answer.is_none()
+            && self.executing.is_none()
+            && self.pending.is_none()
+            && self.speaking.is_none()
+            && self.dictation.is_none()
+            && self.claude_voice.is_empty()
+            && !self.gate.is_muted()
+            && !self.limit_reached();
+        let local = local_now();
+        let sense = jarvis_app::initiative::Sense {
+            hour: local.hour(),
+            day: local.date().to_julian_day(),
+            input_idle,
+            since_talk: now.duration_since(self.last_activity),
+        };
+        let Some(initiative) = self.initiative.as_mut() else {
+            return;
+        };
+        // Что-то играет или идёт звонок — это надолго: не спрашивать систему
+        // каждую минуту (вызовы идут в потоке ядра).
+        let mut busy_for_long = false;
+        let reason = initiative.decide(now, sense, || {
+            if !free || !jarvis_platform::can_disturb() {
+                return false;
+            }
+            busy_for_long = jarvis_platform::mic_busy_elsewhere() || something_plays();
+            !busy_for_long
+        });
+        if busy_for_long {
+            self.initiative_checked = now + INITIATIVE_BUSY_PAUSE;
+        }
+        let Some(reason) = reason else {
+            return;
+        };
+        initiative.spoke(now);
+        tracing::info!(?reason, "инициатива: заговариваю сам");
+        self.last_activity = now;
+        self.llm_generation += 1;
+        let generation = self.llm_generation;
+        let window = if self.config.llm.share_window {
+            jarvis_platform::foreground_window()
+        } else {
+            None
+        };
+        let context = jarvis_app::brain::question_context(
+            local,
+            window.as_ref().map(|w| (w.title.as_str(), w.exe.as_str())),
+        );
+        self.apply(Event::Initiative);
+        self.begin_answer(
+            generation,
+            "(Джарвис заговорил сам)".to_owned(),
+            jarvis_app::initiative::question(reason),
+            context,
+            true,
+            now,
+        );
         self.pipeline.set_barge_in(true);
     }
 
@@ -2908,6 +3182,15 @@ impl Core {
                 failure,
             } if current(generation, &self.answer) => {
                 tracing::warn!(?failure, "нейросеть не ответила");
+                let initiative = self.answer.as_ref().is_some_and(|a| a.initiative);
+                if initiative {
+                    // Сам заговорил и не смог — молча: его никто не спрашивал.
+                    if let Some(answer) = self.answer.as_mut() {
+                        answer.done = true;
+                        answer.failure = Some(failure);
+                    }
+                    return;
+                }
                 if let Some(question) = self.answer.as_ref().map(|a| a.question.clone()) {
                     self.show_answer_text(&question, &failure_text(&failure), AnswerStatus::Failed);
                 }
@@ -3219,8 +3502,27 @@ impl Core {
         if answer.failure.is_none() {
             self.llm_answered = Some(Instant::now());
             self.llm_asked = answer.asks;
-            self.llm_commands.extend(answer.commands);
-            self.planner_queue.extend(answer.planner);
+            // Заговорив сам, Джарвис ничего не делает без просьбы.
+            if !answer.initiative {
+                self.llm_commands.extend(answer.commands);
+                self.planner_queue.extend(answer.planner);
+            }
+        }
+        if answer.initiative {
+            // Сам заговорил: не вышло — молча в ожидание; память на таком ходе
+            // не меняется (инструментов у модели нет, это на всякий случай).
+            if answer.failure.is_some() {
+                self.apply(Event::InitiativeDropped);
+            } else {
+                self.apply(Event::ActionFinished { reply: None });
+            }
+            for request in answer.memory {
+                self.memory_outcome(
+                    &request.tool_use_id,
+                    Err("Джарвис заговорил сам — память не меняется".into()),
+                );
+            }
+            return;
         }
         self.apply(Event::ActionFinished { reply: None });
         if answer.failure.is_none() {
@@ -3937,6 +4239,7 @@ impl Core {
 
     fn emergency_stop(&mut self, stop: Stop) {
         tracing::warn!(source = stop.source(), "аварийная остановка");
+        self.held = None;
         if let Some((_, cancel)) = &self.sleep_job {
             cancel.store(true, Ordering::Release);
         }
@@ -4062,6 +4365,9 @@ impl Core {
         // для нейросети: «а почему не сработало?».
         let by_llm = self.llm_tool.borrow().is_some();
         let stopped = error.as_deref() == Some("аварийная остановка");
+        if result == "failed" && !stopped {
+            self.mood_failure();
+        }
         let outcome = match (result, approval.note) {
             (_, PermissionNote::DryRun) => None,
             (_, _) if stopped => Some("прервано аварийной остановкой"),
@@ -4473,6 +4779,36 @@ impl Core {
         self.send_ui(UiMsg::Indicator(indicator));
     }
 
+    // ---------- настроение ----------
+
+    /// Пользователь сказал что-то Джарвису (команда или вопрос).
+    fn mood_user(&self, text: &str) {
+        if let Some(mood) = self.mood.borrow_mut().as_mut() {
+            mood.on_user(text);
+        }
+        self.show_mood();
+    }
+
+    fn mood_failure(&self) {
+        if let Some(mood) = self.mood.borrow_mut().as_mut() {
+            mood.on_failure();
+        }
+        self.show_mood();
+    }
+
+    /// Настроение в окне — если изменилось.
+    fn show_mood(&self) {
+        self.mood_checked.set(Some(Instant::now()));
+        let name = self.mood.borrow_mut().as_mut().map(|m| m.current());
+        if name != self.mood_shown.get() {
+            if let Some(name) = name {
+                tracing::info!(mood = name, "настроение");
+            }
+            self.mood_shown.set(name);
+            self.send_ui(UiMsg::Mood(name.map(str::to_owned)));
+        }
+    }
+
     fn send_ui(&self, msg: UiMsg) {
         if self.ui.send(msg).is_ok() {
             self.waker.wake();
@@ -4549,6 +4885,7 @@ fn spawn_brain(
             true,
         ),
         planner_tool: config.llm.enabled && config.tiktak.enabled,
+        character: jarvis_app::character::describe(&config.character),
     };
     Brain::spawn(
         factory,
@@ -4654,11 +4991,41 @@ fn permission_dialog(command: &Command, offer_always: bool, slots: &SlotValues) 
     }
 }
 
+/// Что-то играет (видео, музыка) — заговаривать самому не время.
+fn something_plays() -> bool {
+    use jarvis_platform::media_pick::PlayState;
+    jarvis_platform::media_sessions()
+        .map(|list| list.iter().any(|s| s.state == PlayState::Playing))
+        .unwrap_or(true) // не узнали — лучше промолчать
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use jarvis_core::commands::MediaOp;
     use std::path::PathBuf;
+
+    #[test]
+    fn phrases_cut_on_a_preposition_wait_for_the_rest() {
+        // Из логов 2026-12: «…завтра в», «…тойс на».
+        for text in [
+            "какая погода будет завтра в",
+            "поставь таймер на",
+            "расскажи про",
+        ] {
+            assert!(hangs(text), "{text}");
+        }
+        for text in [
+            "в",
+            "открой ютуб",
+            "что у меня в заметках",
+            "поставь на паузу",
+            "",
+        ] {
+            assert!(!hangs(text), "{text}");
+        }
+        assert!(PHRASE_HOLD < jarvis_core::state::SPEAKING_GRACE);
+    }
 
     #[test]
     fn short_follow_ups_are_recognised() {

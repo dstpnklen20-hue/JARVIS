@@ -81,6 +81,11 @@ pub enum Event {
     InvalidValue,
     /// Фраза — вопрос нейросети: ядро отправило его, ответ звучит как действие.
     Question,
+    /// Джарвис сам заговорил (инициатива): из ожидания — ответ звучит как
+    /// действие, по его концу — FOLLOW_UP, чтобы ответить без «Джарвис».
+    Initiative,
+    /// Инициатива не удалась или отменена — молча обратно в ожидание.
+    InitiativeDropped,
     /// «Режим диалога» — ядро уже включило `Timings::dialog`.
     DialogStart,
     /// «Выйди из режима диалога».
@@ -420,6 +425,15 @@ pub fn transition(state: State, event: Event, now: Instant, timings: Timings) ->
             Transition::to(S::Executing, Vec::new())
         }
         (_, E::Question) => Transition::stay(state),
+        // Распознавание включается сразу: «стоп» — пока говорит, ответ — после.
+        (S::Idle, E::Initiative) => {
+            Transition::to(S::Executing, vec![Effect::SetTranscribing(true)])
+        }
+        (_, E::Initiative) => Transition::stay(state),
+        (S::Executing, E::InitiativeDropped) => {
+            Transition::to(S::Idle, vec![Effect::SetTranscribing(false)])
+        }
+        (_, E::InitiativeDropped) => Transition::stay(state),
 
         // --- окончание команды ---
         (S::Executing, E::ActionFinished { reply }) => Transition::to(
@@ -1016,6 +1030,47 @@ mod tests {
                 _ => None,
             };
             assert_eq!(reply.fallback(), expected, "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn initiative_speaks_only_from_idle_and_then_waits_for_a_reply() {
+        let t0 = now();
+        let tr = transition(State::Idle, Event::Initiative, t0, T);
+        assert_eq!(tr.next, State::Executing);
+        assert_eq!(tr.effects, [Effect::SetTranscribing(true)]);
+        for state in all_states(t0).into_iter().chain([asking(t0)]) {
+            if state != State::Idle {
+                assert_eq!(
+                    transition(state, Event::Initiative, t0, T),
+                    Transition::stay(state),
+                    "{state:?}"
+                );
+            }
+        }
+        let done = transition(
+            State::Executing,
+            Event::ActionFinished { reply: None },
+            t0,
+            T,
+        );
+        assert_eq!(
+            done.next,
+            State::FollowUp {
+                until: t0 + T.follow_up
+            }
+        );
+        // Не удалась или отменена — молча в ожидание, распознавание выключено.
+        let dropped = transition(State::Executing, Event::InitiativeDropped, t0, T);
+        assert_eq!(dropped.next, State::Idle);
+        assert_eq!(dropped.effects, [Effect::SetTranscribing(false)]);
+        for state in all_states(t0) {
+            if state != State::Executing {
+                assert_eq!(
+                    transition(state, Event::InitiativeDropped, t0, T),
+                    Transition::stay(state)
+                );
+            }
         }
     }
 

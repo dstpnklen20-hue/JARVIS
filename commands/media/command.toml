@@ -3,14 +3,44 @@
 pack = "media"
 version = 1
 
+# Пауза и продолжение — через сеансы воспроизведения Windows: «пауза» трогает
+# только то, что играет; «продолжи» — то, что Джарвис сам поставил на паузу
+# (голосовые в Telegram и других мессенджерах — никогда).
 [[command]]
-id = "media_play_pause"
-phrases = ["включи музыку", "поставь на паузу", "пауза", "продолжи", "продолжи воспроизведение"]
-description = "нажмёт «воспроизведение/пауза»"
+id = "media_pause"
+phrases = ["поставь на паузу", "пауза", "поставь видео на паузу", "поставь музыку на паузу", "останови видео", "останови музыку"]
+description = "поставит на паузу то, что сейчас играет (видео, музыку); ничего не включает"
 reply = "none"
 [command.action]
 type = "media"
-operation = "play_pause"
+operation = "pause"
+
+[[command]]
+id = "media_play"
+phrases = ["продолжи", "продолжи воспроизведение"]
+description = "продолжит то, что стоит на паузе (сначала то, что Джарвис сам поставил на паузу)"
+reply = "none"
+[command.action]
+type = "media"
+operation = "play"
+
+[[command]]
+id = "media_play_video"
+phrases = ["продолжи видео", "включи видео", "запусти видео"]
+description = "продолжит видео на паузе (в браузере)"
+reply = "none"
+[command.action]
+type = "media"
+operation = "play_video"
+
+[[command]]
+id = "media_play_music"
+phrases = ["включи музыку", "продолжи музыку"]
+description = "продолжит музыку на паузе (в музыкальном плеере)"
+reply = "none"
+[command.action]
+type = "media"
+operation = "play_music"
 
 [[command]]
 id = "media_next"

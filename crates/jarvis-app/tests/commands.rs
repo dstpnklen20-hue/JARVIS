@@ -113,7 +113,7 @@ fn wake_word_and_command_in_one_breath() {
     let mut s = setup();
     for (file, expected) in [
         ("pavel_jarvis_youtube.wav", "open_youtube"),
-        ("irina_jarvis_music.wav", "media_play_pause"),
+        ("irina_jarvis_music.wav", "media_play_music"),
     ] {
         let resolution = decide(&mut s, &root().join("tests/fixtures/wake").join(file));
         assert!(

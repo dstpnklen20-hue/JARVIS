@@ -53,6 +53,9 @@ impl Resolution {
 pub struct CommandResolver {
     matcher: CommandMatcher,
     wake: WakeMatcher,
+    /// Фразы-начала других фраз («продолжи» ← «продолжи видео»): по ним не
+    /// решать раньше конца фразы.
+    prefix_phrases: std::collections::HashSet<String>,
     ids: Vec<String>,
     /// Описания слотов команд (по тем же индексам, что `ids`).
     slot_specs: Vec<std::collections::BTreeMap<String, SlotSpec>>,
@@ -334,7 +337,23 @@ impl CommandResolver {
             min_score: nlu.min_score,
             ambiguity_margin: nlu.ambiguity_margin,
         };
+        // Фразы, которые — начало более длинной фразы другой команды.
+        let all: Vec<String> = entries
+            .iter()
+            .flat_map(|e| e.phrases.iter())
+            .map(|p| normalize_words(&strip_placeholders(p)).join(" "))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let prefix_phrases = all
+            .iter()
+            .filter(|p| {
+                all.iter()
+                    .any(|q| q.len() > p.len() && q.starts_with(&format!("{p} ")))
+            })
+            .cloned()
+            .collect();
         Self {
+            prefix_phrases,
             matcher: CommandMatcher::with_slots(&entries, thresholds),
             wake,
             ids,
@@ -351,6 +370,11 @@ impl CommandResolver {
         if let Resolution::Command { id, score, slots } = resolution
             && *score >= EXACT_SCORE
         {
+            // «Продолжи» — начало «продолжи видео»: ждать конца фразы.
+            let said = normalize_words(&self.strip_wake(text)).join(" ");
+            if self.prefix_phrases.contains(&said) {
+                return None;
+            }
             return (slots.is_empty() && id != BUILTIN_NEW_TOPIC).then(|| id.clone());
         }
         if self.prefix_min_ratio <= 0.0 {
@@ -389,12 +413,21 @@ impl CommandResolver {
                     || self.wake.near_miss(std::slice::from_ref(w)).is_some()
             })
             .count();
-        words[lead..]
+        let rest: Vec<String> = words[lead..]
             .iter()
             .filter(|w| !self.wake.matches(w))
             .cloned()
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect();
+        // «Джой» вместо «Джарвис» после паузы перед командой (2026-12-16…21,
+        // пять раз «Не понял» сразу после «Да, сэр»): вся фраза — одно короткое
+        // слово с началом слова активации, и это не команда («стоп» — команда).
+        if let [word] = rest.as_slice()
+            && self.wake.is_fragment(word)
+            && !matches!(self.resolve(word), Resolution::Command { .. })
+        {
+            return String::new();
+        }
+        rest.join(" ")
     }
 
     pub fn resolve(&self, text: &str) -> Resolution {
@@ -790,6 +823,27 @@ mod tests {
             "слушай включи музыку"
         );
         assert_eq!(resolver().resolve("джарвис"), Resolution::Empty);
+        // Обрывок «Джарвиса» в начале первой фразы — не команда.
+        let r = resolver();
+        assert_eq!(r.strip_wake_lead("джой"), "");
+        assert_eq!(r.strip_wake_lead("джарвис джой"), "");
+        assert_eq!(r.strip_wake_lead("пауза"), "пауза");
+        // Команда из короткого слова — не обрывок, даже если начало похоже.
+        let odd = CommandResolver::new(
+            &Registry::default(),
+            WakeMatcher::new(["джарвис", "старвис"], 1),
+            &nlu(),
+        );
+        assert_eq!(odd.strip_wake_lead("джарвис стоп"), "стоп");
+        assert_eq!(odd.strip_wake_lead("стоп"), "стоп");
+        // «Продолжи» — начало «продолжи видео»: по частичному тексту не решать.
+        let r = resolver();
+        assert_eq!(r.instant("продолжи", &r.resolve("продолжи")), None);
+        assert_eq!(
+            r.instant("пауза", &r.resolve("пауза")).as_deref(),
+            Some("media_pause")
+        );
+        assert_eq!(r.strip_wake_lead("не ставь таймер"), "не ставь таймер");
     }
 
     #[test]
@@ -861,7 +915,10 @@ mod tests {
     fn shipped_commands_resolve() {
         assert_eq!(id("джарвис открой ютуб"), "open_youtube");
         assert_eq!(id("но открой пожалуйста ютуб"), "open_youtube");
-        assert_eq!(id("включи музыку"), "media_play_pause");
+        assert_eq!(id("включи музыку"), "media_play_music");
+        assert_eq!(id("поставь на паузу"), "media_pause");
+        assert_eq!(id("продолжи видео"), "media_play_video");
+        assert_eq!(id("продолжи"), "media_play");
         assert_eq!(id("следующий трек"), "media_next");
         assert_eq!(id("сделай громче"), "media_volume_up");
         assert_eq!(id("тише"), "media_volume_down");

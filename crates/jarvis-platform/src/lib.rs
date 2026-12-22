@@ -5,6 +5,8 @@ use std::fmt;
 
 /// Текст → звуки встроенным espeak-ng (для ударений в синтезе речи).
 pub mod espeak;
+/// Выбор плеера для «пауза» / «продолжи» (чистые функции).
+pub mod media_pick;
 // Сборка espeak-ng лежит в статических библиотеках sherpa-onnx: крейт нужен,
 // чтобы они попали в сборку вместе с этим.
 use sherpa_onnx as _;
@@ -54,10 +56,15 @@ pub use windows::{
 /// Системные действия команд: адреса, мультимедиа, процессы, клавиши, питание, громкость.
 #[cfg(windows)]
 pub use windows::{
-    ForegroundWindow, MediaKey, Power, RunEnd, activate_browser_tab, close_app, focus_app,
-    focus_browser, foreground_window, keep_append_line, keep_open_note, media_key, open_url, power,
-    press_keys, process_running, release_all_keys, run_and_wait, set_volume, spawn_detached,
+    ForegroundWindow, MediaDone, MediaFail, MediaKey, Power, RunEnd, activate_browser_tab,
+    close_app, focus_app, focus_browser, foreground_window, keep_append_line, keep_open_note,
+    media_key, media_session, media_sessions, open_url, power, press_keys, process_running,
+    release_all_keys, run_and_wait, set_volume, spawn_detached,
 };
+
+/// Присутствие человека: простой клавиатуры и мыши, можно ли беспокоить.
+#[cfg(windows)]
+pub use windows::{can_disturb, mic_busy_elsewhere, user_idle};
 
 /// Долгий процесс с построчным выводом (задача Claude Code).
 #[cfg(windows)]

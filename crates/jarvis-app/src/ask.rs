@@ -117,6 +117,7 @@ pub fn run(
                 false,
             ),
             planner_tool: false,
+            character: jarvis_app::character::describe(&config.character),
         },
         Box::new(move |e| {
             let _ = tx.send(e);

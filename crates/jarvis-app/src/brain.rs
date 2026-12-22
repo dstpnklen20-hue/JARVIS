@@ -129,6 +129,8 @@ enum BrainRequest {
     HideDayLog,
     /// Блок долгой памяти для подсказки (с начала следующего разговора).
     Memory(Option<String>),
+    /// Строка о настроении (с начала следующего разговора).
+    Mood(Option<String>),
     /// Расход стороннего запроса («сон») — в общий учёт.
     Spend {
         model: String,
@@ -152,6 +154,8 @@ pub struct BrainOptions {
     pub lookups: Option<Arc<dyn Lookups>>,
     /// Давать модели «добавить в Tik Tak» (`tiktak.enabled`).
     pub planner_tool: bool,
+    /// Характер словами ([`crate::character::describe`]).
+    pub character: String,
 }
 
 /// Ручка потока. При удалении поток завершается.
@@ -215,6 +219,11 @@ impl Brain {
         let _ = self.requests.send(BrainRequest::Memory(block));
     }
 
+    /// Настроение для следующего разговора (`None` — без настроения).
+    pub fn set_mood(&self, line: Option<String>) {
+        let _ = self.requests.send(BrainRequest::Mood(line));
+    }
+
     /// Учесть расход запроса мимо разговора («сон»).
     pub fn record_spend(&self, model: String, usage: jarvis_llm::Usage) {
         let _ = self.requests.send(BrainRequest::Spend { model, usage });
@@ -240,11 +249,17 @@ pub fn tool_list(
     tools
 }
 
-/// Подсказка разговора: характер и, если есть, долгая память и прошлые
-/// разговоры сегодняшнего дня ([`crate::day_context::today_block`]).
-pub fn system_prompt(date: &str, memory: Option<&str>, today: Option<&str>) -> String {
-    let mut text = persona(date);
-    for block in [memory, today].into_iter().flatten() {
+/// Подсказка разговора: характер, настроение и, если есть, долгая память и
+/// прошлые разговоры сегодняшнего дня ([`crate::day_context::today_block`]).
+pub fn system_prompt(
+    date: &str,
+    character: &str,
+    mood: Option<&str>,
+    memory: Option<&str>,
+    today: Option<&str>,
+) -> String {
+    let mut text = persona(date, character);
+    for block in [mood, memory, today].into_iter().flatten() {
         text.push_str("\n\n");
         text.push_str(block);
     }
@@ -353,7 +368,12 @@ fn exchange(
     }));
     Exchange {
         time: stamp(local_now()),
-        question: question.to_owned(),
+        // Подсказка инициативы — не слова пользователя.
+        question: if question.starts_with(crate::initiative::MARK) {
+            "(Джарвис заговорил сам)".to_owned()
+        } else {
+            question.to_owned()
+        },
         answer: answer.trim().to_owned(),
         tools,
     }
@@ -375,8 +395,10 @@ fn worker(
         memory_tool,
         lookups,
         planner_tool,
+        character,
     } = options;
     let mut memory_block: Option<String> = None;
+    let mut mood_line: Option<String> = None;
     if let Some(ledger) = ledger.as_mut() {
         events(BrainEvent::Spent {
             answer: None,
@@ -415,6 +437,7 @@ fn worker(
                 }
             }
             BrainRequest::Memory(block) => memory_block = block,
+            BrainRequest::Mood(line) => mood_line = line,
             BrainRequest::Spend { model, usage } => {
                 if let Some(ledger) = ledger.as_mut()
                     && !usage.is_empty()
@@ -460,8 +483,13 @@ fn worker(
                     forgotten.retain(|(_, to)| to.starts_with(&day));
                     let today_block = today_from_log(&day_log, &forgotten);
                     tracing::info!(today = today_block.is_some(), "новый разговор");
-                    system =
-                        system_prompt(&today(), memory_block.as_deref(), today_block.as_deref());
+                    system = system_prompt(
+                        &today(),
+                        &character,
+                        mood_line.as_deref(),
+                        memory_block.as_deref(),
+                        today_block.as_deref(),
+                    );
                     conversation_from = Some(stamp(local_now()));
                 }
                 if model.is_none() {
@@ -490,8 +518,9 @@ fn worker(
                 let mut looked = Looked::default();
                 // Модель видела текст чужих сайтов (поиск) — см. `sort_calls`.
                 let mut searched = false;
-                // Ход без инструментов: справки кончились, нужен ответ.
-                let mut answer_only = false;
+                // Ход без инструментов: справки кончились, нужен ответ. Заговорив
+                // сам, Джарвис ничего не ищет и не делает — только говорит.
+                let mut answer_only = question.starts_with(crate::initiative::MARK);
                 // Где в `text` начинается текст текущего хода.
                 let mut round_start: usize;
                 let ended: Result<AssistantTurn, Stop> = loop {
@@ -1405,6 +1434,7 @@ mod tests {
             memory_tool: true,
             lookups: None,
             planner_tool: false,
+            character: jarvis_llm::DEFAULT_CHARACTER.into(),
         }
     }
 

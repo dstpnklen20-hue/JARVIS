@@ -244,7 +244,16 @@ pub enum ActionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaOp {
+    /// Клавиша «воспроизведение/пауза» (Windows сама выбирает плеер).
     PlayPause,
+    /// Поставить на паузу то, что играет (сеансы Windows; ничего не включает).
+    Pause,
+    /// Продолжить то, что Джарвис поставил на паузу, или текущее.
+    Play,
+    /// Продолжить, лучше — видео в браузере.
+    PlayVideo,
+    /// Продолжить, лучше — музыкальный плеер.
+    PlayMusic,
     Next,
     Previous,
     Stop,
@@ -300,6 +309,22 @@ impl ActionSpec {
                 level,
                 ..
             } => format!("установит громкость {}%", level.as_deref().unwrap_or("?")),
+            ActionSpec::Media {
+                operation: MediaOp::Pause,
+                ..
+            } => "поставит на паузу то, что играет".into(),
+            ActionSpec::Media {
+                operation: MediaOp::Play,
+                ..
+            } => "продолжит то, что стоит на паузе".into(),
+            ActionSpec::Media {
+                operation: MediaOp::PlayVideo,
+                ..
+            } => "продолжит видео на паузе".into(),
+            ActionSpec::Media {
+                operation: MediaOp::PlayMusic,
+                ..
+            } => "продолжит музыку на паузе".into(),
             ActionSpec::Media {
                 operation, steps, ..
             } => match steps {
@@ -1640,7 +1665,7 @@ operation = "next"
         assert!(r.errors.is_empty(), "{:#?}", r.errors);
         assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
         assert!(r.get("open_youtube").is_some());
-        assert!(r.get("media_play_pause").is_some());
+        assert!(r.get("media_pause").is_some() && r.get("media_play").is_some());
     }
 
     /// Манифест с одной командой и заданным действием (и слотами) в папке `dir`.

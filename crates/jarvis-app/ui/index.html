@@ -570,7 +570,11 @@
         <div class="act" data-act="media">
           <label class="fld"><span>Что сделать</span>
             <select id="ed-media">
-              <option value="play_pause">Пауза / продолжить</option>
+              <option value="pause">Поставить на паузу</option>
+              <option value="play">Продолжить</option>
+              <option value="play_video">Продолжить видео</option>
+              <option value="play_music">Продолжить музыку</option>
+              <option value="play_pause">Клавиша «пауза / продолжить»</option>
               <option value="next">Следующий трек</option>
               <option value="previous">Предыдущий трек</option>
               <option value="stop">Остановить</option>
@@ -689,6 +693,28 @@
         <div class="row">
           <label>Город для погоды<small>когда в вопросе город не назван; пусто — Джарвис спросит</small></label>
           <input class="field" type="text" id="set-city" placeholder="не задан" maxlength="60" spellcheck="false">
+        </div>
+        <div class="row">
+          <label>Характер<small>тон ответов нейросети; команды и точность от него не зависят</small></label>
+          <select id="set-character"></select>
+        </div>
+        <div class="row">
+          <label>Ирония<small>0 — без шуток, 10 — подколка почти в каждом ответе</small></label>
+          <input type="range" id="set-irony" min="0" max="10" step="1">
+          <span class="val" id="set-irony-val"></span>
+        </div>
+        <div class="row">
+          <label>Теплота<small>0 — сдержанный, 10 — участливый, подбадривает</small></label>
+          <input type="range" id="set-warmth" min="0" max="10" step="1">
+          <span class="val" id="set-warmth-val"></span>
+        </div>
+        <div class="row">
+          <label>Настроение<small>меняется само: время суток, «характер дня», спасибо и грубость, долгая разлука; только тон</small></label>
+          <span class="switch"><input type="checkbox" id="set-mood"><i></i></span>
+        </div>
+        <div class="row">
+          <label>Заговаривать первым<small>когда вы вернулись к компьютеру или давно не разговаривали; не ночью, не в игре и фильме, не когда что-то играет; до 3 раз в день</small></label>
+          <span class="switch"><input type="checkbox" id="set-initiative"><i></i></span>
         </div>
         <div class="row">
           <label>Tik Tak<small>расписание и «добавить задачу» — только после вашего «да»; задачи уходят в нейросеть вместе с разговором; нужен Node.js</small></label>
@@ -1108,7 +1134,7 @@ function openEditor(form) {
   $("ed-close").checked = a.type === "launch_app" ? !!a.close : true;
   $("ed-keys").value = (a.keys || []).join("+");
   $("ed-key").value = a.key || "";
-  $("ed-media").value = a.operation || "play_pause";
+  $("ed-media").value = a.operation || "pause";
   $("ed-level").value = a.level ?? 40;
   $("ed-say").value = a.reply || "ok";
   $("ed-error").textContent = "";
@@ -1315,6 +1341,13 @@ function fillSettings(s) {
   $("set-share-window").checked = s.share_window;
   $("set-search").checked = s.search;
   $("set-city").value = s.city;
+  options($("set-character"), s.characters, s.character);
+  $("set-irony").value = s.irony;
+  $("set-irony-val").textContent = s.irony;
+  $("set-warmth").value = s.warmth;
+  $("set-warmth-val").textContent = s.warmth;
+  $("set-mood").checked = s.mood;
+  $("set-initiative").checked = s.initiative;
   $("set-tiktak").checked = s.tiktak;
   $("set-tiktak-connector").value = s.tiktak_connector;
   $("set-obsidian").checked = s.obsidian;
@@ -1340,6 +1373,8 @@ function limitHint() {
 }
 $("set-rub").addEventListener("input", limitHint);
 $("set-follow").addEventListener("input", (e) => { $("set-follow-val").textContent = e.target.value + " с"; });
+$("set-irony").addEventListener("input", (e) => { $("set-irony-val").textContent = e.target.value; });
+$("set-warmth").addEventListener("input", (e) => { $("set-warmth-val").textContent = e.target.value; });
 $("set-volume").addEventListener("input", (e) => { $("set-volume-val").textContent = e.target.value + "%"; });
 $("set-autostart").addEventListener("change", (e) => send({ type: "autostart", on: e.target.checked }));
 $("save").addEventListener("click", () => send({
@@ -1363,6 +1398,11 @@ $("save").addEventListener("click", () => send({
   obsidian: $("set-obsidian").checked,
   obsidian_vault: $("set-obsidian-vault").value.trim(),
   obsidian_exclude: $("set-obsidian-exclude").value.trim(),
+  character: $("set-character").value,
+  irony: Number($("set-irony").value),
+  warmth: Number($("set-warmth").value),
+  mood: $("set-mood").checked,
+  initiative: $("set-initiative").checked,
   model: $("set-model").value,
   backup_model: $("set-backup").value,
   server: $("set-server").value.trim(),
@@ -1409,7 +1449,7 @@ if (native) {
       { id: "open_google", pack: "browser", phrases: ["открой гугл"], action: "Открыть https://www.google.com", permission: "always" },
       { id: "open_browser", pack: "browser", phrases: ["открой браузер"], action: "Запустить firefox.exe (открыт — вывести окно вперёд)", permission: "ask" },
       { id: "volume_set", pack: "media", phrases: ["громкость на {level}", "поставь громкость {level}"], action: "Громкость системы {level}% (0–100)", permission: "always" },
-      { id: "play_pause", pack: "media", phrases: ["пауза", "продолжи"], action: "Клавиша «Воспроизведение/пауза»", permission: "always" },
+      { id: "media_pause", pack: "media", phrases: ["пауза", "поставь на паузу"], action: "Поставит на паузу то, что играет", permission: "always" },
       { id: "task_manager", pack: "system", phrases: ["открой диспетчер задач"], action: "Нажать Ctrl+Shift+Esc", permission: "ask" },
       { id: "lock", pack: "system", phrases: ["заблокируй компьютер"], action: "Заблокировать компьютер", always_ask: true },
       { id: "shutdown", pack: "system", phrases: ["выключи компьютер"], action: "Выключить компьютер", always_ask: true },
@@ -1444,6 +1484,12 @@ if (native) {
       obsidian: false,
       obsidian_vault: "",
       obsidian_exclude: "",
+      characters: [{ value: "butler", label: "Ироничный британский дворецкий" }, { value: "business", label: "Деловой, без шуток" }, { value: "friendly", label: "Дружелюбный" }, { value: "sarcastic", label: "Язвительный (подкалывает, но не грубит)" }],
+      character: "butler",
+      irony: 5,
+      warmth: 5,
+      mood: true,
+      initiative: true,
       models: [{ value: "claude-sonnet-5-5", label: "Sonnet 5.5 (рекомендую)" }, { value: "claude-sonnet-5", label: "Sonnet 5 — прошлая" }, { value: "claude-opus-5-5", label: "Opus 5.5 — умнее, дороже" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
       model: "claude-sonnet-5",
       backups: [{ value: "", label: "Нет" }, { value: "claude-haiku-5-5", label: "Haiku 5.5 — дешевле всех" }],
