@@ -243,6 +243,23 @@ impl Choice {
     }
 }
 
+/// Почему не выполнено — Джарвиса поставили на паузу.
+const PAUSED: &str = "Джарвис поставлен на паузу";
+
+/// Вопрос-разрешение закрылся, а ответа не было: как записать в журнал.
+/// `None` — вопроса не было или он ещё задан. (Ответ и аварийная остановка
+/// забирают вопрос раньше — им это не мешает.)
+fn unanswered(before: State, after: State) -> Option<(PermissionNote, Option<String>)> {
+    if !matches!(before, State::AskingPermission { .. }) {
+        return None;
+    }
+    match after {
+        State::AskingPermission { .. } => None,
+        State::Paused => Some((PermissionNote::No, Some(PAUSED.to_owned()))),
+        _ => Some((PermissionNote::Timeout, None)),
+    }
+}
+
 /// Однословные переспросы после ответа нейросети — ей, хотя короче
 /// `llm.min_words`: «подробнее», «почему».
 /// Не «дальше» и не «продолжай»: это команды музыки (следующий трек, плей).
@@ -4181,6 +4198,12 @@ impl Core {
         // И пока Джарвис договаривает итог прошлой команды: фраза таймера
         // звучит сразу, и следующая команда оборвала бы её («поставь таймеры
         // на три и на пять минут» — было слышно только про пять).
+        // На паузе просьбы нейросети забываются: спрашивать о них после
+        // паузы, может быть через час, — неожиданно.
+        if self.state == State::Paused {
+            self.drop_llm_requests(PAUSED);
+            return;
+        }
         let free = self.answer.is_none()
             && self.executing.is_none()
             && self.pending.is_none()
@@ -4232,6 +4255,21 @@ impl Core {
                     });
                 }
             }
+        }
+    }
+
+    /// Забыть просьбы нейросети, до которых не дошло (команды, «забудь»,
+    /// записи в Tik Tak), и сообщить ей об этом.
+    fn drop_llm_requests(&mut self, why: &str) {
+        let ids: Vec<String> = (self.llm_commands.drain(..).map(|r| r.tool_use_id))
+            .chain(self.memory_forget.drain(..).map(|r| r.tool_use_id))
+            .chain(self.planner_queue.drain(..).map(|r| r.tool_use_id))
+            .collect();
+        if !ids.is_empty() {
+            tracing::info!(count = ids.len(), why, "просьбы нейросети забыты");
+        }
+        for id in ids {
+            self.memory_outcome(&id, Err(why.to_owned()));
         }
     }
 
@@ -4371,6 +4409,9 @@ impl Core {
         let outcome = match (result, approval.note) {
             (_, PermissionNote::DryRun) => None,
             (_, _) if stopped => Some("прервано аварийной остановкой"),
+            ("not_executed", _) if error.as_deref() == Some(PAUSED) => {
+                Some("не выполнено: Джарвиса поставили на паузу")
+            }
             ("ok", _) => Some("выполнено"),
             ("not_executed", PermissionNote::Timeout) => {
                 Some("не выполнено: пользователь не ответил на вопрос-разрешение")
@@ -4411,7 +4452,10 @@ impl Core {
                     "nothing" => {
                         "Выполнено: делать было нечего, Джарвис сказал об этом.".to_owned()
                     }
-                    "not_executed" => "Не выполнено: пользователь не разрешил.".to_owned(),
+                    "not_executed" => format!(
+                        "Не выполнено: {}.",
+                        error.as_deref().unwrap_or("пользователь не разрешил")
+                    ),
                     _ => format!(
                         "Не удалось{}.",
                         error
@@ -4662,19 +4706,18 @@ impl Core {
         let tr = transition(self.state, event.clone(), Instant::now(), self.timings);
         self.state = tr.next;
 
-        // Тишина в ответ на вопрос — не выполнять, записать в журнал.
-        if matches!(before, State::AskingPermission { .. })
-            && self.state == State::Idle
-            && event == Event::Tick
+        // Вопрос закрылся без ответа (тишина, пауза из меню значка) — не
+        // выполнять, записать в журнал; иначе он «висел» бы и после паузы.
+        if let Some((note, why)) = unanswered(before, self.state)
             && let Some(pending) = self.pending.take()
         {
-            tracing::info!(command = %pending.id, "ответа нет — не выполняю");
+            tracing::info!(command = %pending.id, ?note, "ответа нет — не выполняю");
             let approval = Approval {
                 heard: pending.heard,
-                note: PermissionNote::Timeout,
+                note,
                 answered_by: None,
             };
-            self.write_journal(&approval, &pending.id, "not_executed", None);
+            self.write_journal(&approval, &pending.id, "not_executed", why);
         }
 
         for effect in tr.effects {
@@ -4717,7 +4760,7 @@ impl Core {
                     if let Some(window) = self.text_window.take() {
                         window.close();
                     }
-                    self.llm_commands.clear();
+                    self.drop_llm_requests("аварийная остановка");
                     self.dictation = None;
                     self.drop_unstarted_claude("аварийная остановка");
                 }
@@ -5025,6 +5068,23 @@ mod tests {
             assert!(!hangs(text), "{text}");
         }
         assert!(PHRASE_HOLD < jarvis_core::state::SPEAKING_GRACE);
+    }
+
+    #[test]
+    fn question_closed_by_pause_does_not_hang() {
+        let asking = State::AskingPermission {
+            until: Instant::now(),
+        };
+        assert_eq!(
+            unanswered(asking, State::Paused),
+            Some((PermissionNote::No, Some(PAUSED.to_owned())))
+        );
+        assert_eq!(
+            unanswered(asking, State::Idle),
+            Some((PermissionNote::Timeout, None))
+        );
+        assert_eq!(unanswered(asking, asking), None);
+        assert_eq!(unanswered(State::Executing, State::Paused), None);
     }
 
     #[test]

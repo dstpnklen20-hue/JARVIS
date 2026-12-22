@@ -1024,6 +1024,25 @@ level = \"{level}\"
     }
 
     #[test]
+    fn asking_about_notes_is_a_question_not_a_command() {
+        let r = resolver();
+        for text in [
+            "разбери мои заметки",
+            "разбери мое хранилище обсидиан",
+            "предложи идеи по моим заметкам",
+            "предложи мне новые идеи",
+            "какие у меня есть идеи",
+            "что мне делать дальше по моим заметкам",
+        ] {
+            let got = r.resolve(text);
+            assert!(
+                matches!(got, Resolution::NotUnderstood { .. }),
+                "{text}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_phrase_is_not_understood() {
         assert!(matches!(
             resolver().resolve("купи хлеба и молока"),

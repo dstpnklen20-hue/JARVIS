@@ -1,5 +1,6 @@
 //! Заметки Obsidian для нейросети — только чтение: `notes_search` (поиск по
-//! .md-файлам хранилища) и `notes_read` (заметка целиком). Ничего не пишет.
+//! .md-файлам хранилища), `notes_read` (заметка целиком) и `notes_overview`
+//! (обзор всего хранилища: для разбора и идей). Ничего не пишет.
 //!
 //! Хранилище может лежать на Google Диске (файлы подкачиваются при чтении),
 //! поэтому тексты держатся в памяти и перечитываются, только когда файл
@@ -10,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use jarvis_core::slots::SlotValues;
 use jarvis_llm::ToolCall;
@@ -23,6 +24,7 @@ use crate::memory::key_words;
 
 pub const SEARCH_TOOL: &str = "notes_search";
 pub const READ_TOOL: &str = "notes_read";
+pub const OVERVIEW_TOOL: &str = "notes_overview";
 const QUERY_MAX_CHARS: usize = 200;
 const PATH_MAX_CHARS: usize = 300;
 /// Больше — не заметка (или не читать целиком).
@@ -37,6 +39,46 @@ const LINE_MAX_CHARS: usize = 200;
 const SEARCH_MAX_CHARS: usize = 4000;
 /// Длинная заметка читается частями не длиннее.
 const PART_MAX_CHARS: usize = 12_000;
+const FOLDER_MAX_CHARS: usize = 100;
+/// Обзор: сколько показать в каждом разделе (весь — не больше ~10 тыс. знаков).
+const OVERVIEW_FOLDERS: usize = 20;
+const OVERVIEW_IDEAS: usize = 12;
+const OVERVIEW_RECENT: usize = 10;
+const OVERVIEW_TASKS: usize = 12;
+const OVERVIEW_TASKS_PER_NOTE: usize = 3;
+const OVERVIEW_OLD: usize = 8;
+const OVERVIEW_LINE_CHARS: usize = 140;
+/// Не менялась дольше — «давно не трогали».
+const OLD_AFTER: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// Заметка (или папка) с таким словом в названии — про идеи и планы.
+const IDEA_WORDS: [&str; 26] = [
+    "идея",
+    "идеи",
+    "идей",
+    "идею",
+    "идеями",
+    "план",
+    "планы",
+    "планов",
+    "планами",
+    "проект",
+    "проекты",
+    "проектов",
+    "цель",
+    "цели",
+    "целей",
+    "мечта",
+    "мечты",
+    "замысел",
+    "замыслы",
+    "задумка",
+    "задумки",
+    "мысль",
+    "мысли",
+    "мыслей",
+    "хотелки",
+    "вишлист",
+];
 
 pub fn definitions() -> Vec<Value> {
     vec![
@@ -71,6 +113,27 @@ pub fn definitions() -> Vec<Value> {
                 "required": ["path"]
             }
         }),
+        json!({
+            "name": OVERVIEW_TOOL,
+            "description": "Обзор хранилища заметок целиком: папки, последние записи в заметках \
+                с идеями и планами, что менялось недавно, незавершённые дела, что давно не \
+                трогали. Вызывай, когда пользователь просит разобрать его заметки или хранилище \
+                в целом, подвести по ним итог, предложить идеи или что делать дальше («разбери \
+                мои заметки», «предложи идеи по моим записям»). Потом прочитай notes_read одну-три \
+                самые подходящие заметки (все сразу, одним ходом: так быстрее) — обзор \
+                показывает только обрывки. Идеи предлагай \
+                конкретные и новые, а не пересказ: свяжи две записи, продолжи начатое, напомни \
+                забытое; скажи, из какой заметки мысль. Ответ \
+                прозвучит вслух: две идеи, на каждую одно-два коротких предложения, весь ответ — \
+                до шестисот знаков; остальное — если попросит «ещё» или «подробнее». Про одну \
+                тему или заметку — notes_search, а не обзор.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "folder": {"type": "string", "description": "только эта папка, например «Учёба»; не указана — всё хранилище"}
+                }
+            }
+        }),
     ]
 }
 
@@ -91,6 +154,8 @@ enum Request {
     Search(String),
     /// Путь и номер части (с 1).
     Read(PathBuf, usize),
+    /// Папка; `None` — всё хранилище.
+    Overview(Option<String>),
 }
 
 fn parse(call: &ToolCall) -> Result<Request, String> {
@@ -108,6 +173,17 @@ fn parse(call: &ToolCall) -> Result<Request, String> {
             .filter(|n| *n >= 1)
             .ok_or("part — номер части заметки, с 1")?;
         return Ok(Request::Read(path, part));
+    }
+    if call.name == OVERVIEW_TOOL {
+        let folder = input["folder"].as_str().unwrap_or("");
+        let folder = folder
+            .trim()
+            .trim_matches(['"', '«', '»', '/', '\\'])
+            .replace('\\', "/");
+        if folder.chars().count() > FOLDER_MAX_CHARS || folder.chars().any(char::is_control) {
+            return Err("folder — короткое название папки, например «Учёба»".into());
+        }
+        return Ok(Request::Overview((!folder.is_empty()).then_some(folder)));
     }
     let query = input["query"].as_str().unwrap_or("").trim();
     if query.chars().count() > QUERY_MAX_CHARS || query.chars().any(char::is_control) {
@@ -373,6 +449,11 @@ impl Notes {
         Ok(search_text(&index, query))
     }
 
+    fn overview(&self, folder: Option<&str>) -> Result<String, String> {
+        let index = self.refresh()?;
+        overview_text(&index, folder, SystemTime::now())
+    }
+
     fn read(&self, rel: &Path, part: usize) -> Result<String, String> {
         let closed = || Err("эта папка закрыта для Джарвиса".to_owned());
         if self.closed(rel) {
@@ -538,19 +619,335 @@ fn search_text(index: &Index, query: &str) -> String {
     text
 }
 
+/// Слова через пробелы и знаки, строчными.
+fn plain_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+}
+
+fn is_idea_note(rel: &Path) -> bool {
+    plain_words(&rel.with_extension("").to_string_lossy())
+        .any(|word| IDEA_WORDS.contains(&word.as_str()))
+}
+
+/// Строка похожа на пароль, ключ или номер карты. Обзор берёт строки без
+/// спроса о них — такое в нейросеть не отдавать. Строже, чем для памяти.
+fn looks_secret(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let named = [
+        "парол",
+        "password",
+        "passwd",
+        "токен",
+        "token",
+        "secret",
+        "api key",
+        "api_key",
+        "apikey",
+        "api-key",
+        "cvv",
+        "логин",
+        "login",
+    ];
+    let mixed = |piece: &str| {
+        piece.chars().count() >= 24
+            && piece.chars().any(|c| c.is_ascii_digit())
+            && piece.chars().any(|c| c.is_ascii_alphabetic())
+    };
+    // Дата записи («22.12.2026 15:30 — …») — не номер документа.
+    let entry = jarvis_actions::notes::entry_text(line.trim_start_matches(['-', '*', ' ']));
+    crate::memory::looks_secret(entry)
+        || named.iter().any(|word| lower.contains(word))
+        || line.split_whitespace().any(|word| {
+            // Адрес с логином и паролем: «postgres://user:pass@host».
+            let with_login = word
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split('/').next())
+                .is_some_and(|host| host.contains('@') && host.contains(':'));
+            // Ключ — и вплотную к русскому слову, и внутри адреса.
+            let key = !word.contains("[[")
+                && word
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                    .any(mixed);
+            with_login || key || (word.is_ascii() && !word.contains("://") && mixed(word))
+        })
+}
+
+/// Текст без свойств Obsidian (блок `---` в начале).
+fn without_properties(text: &str) -> &str {
+    let text = text.trim_start_matches('\u{feff}');
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return text;
+    };
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        at += line.len();
+        if line.trim_end() == "---" {
+            return rest.get(at..).unwrap_or("");
+        }
+    }
+    text // блок не закрыт — это просто черта
+}
+
+/// Дело `- [ ] …` — его текст.
+fn open_task(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix(['-', '*', '+'])?;
+    let task = rest.trim_start().strip_prefix("[ ]")?.trim();
+    (!task.is_empty()).then_some(task)
+}
+
+/// Строки заметки без свойств, подвала и секретов. После строки-подписи
+/// («Пароль от почты:») — и всё до пустой строки, под таким заголовком
+/// («# Пароли») — до следующего заголовка: сам пароль по виду не узнать.
+fn safe_lines(text: &str) -> Vec<&str> {
+    // Сначала свойства: их закрывающая черта — не начало подвала.
+    let body = jarvis_actions::notes::without_footer(without_properties(text));
+    let mut out = Vec::new();
+    let (mut after_label, mut after_heading) = (false, false);
+    for line in body.lines().map(str::trim) {
+        let heading = line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+        if heading {
+            (after_label, after_heading) = (false, false);
+        }
+        if line.is_empty() {
+            after_label = false;
+            continue;
+        }
+        if looks_secret(line) {
+            after_heading |= heading;
+            after_label |= line.trim_end_matches('*').ends_with(':');
+            continue;
+        }
+        if !after_label && !after_heading && !line.starts_with("**Связи:**") {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Строки, по которым видно, о чём заметка, — со словами. Заметка с секретом
+/// в названии («Пароли.md») — без строк.
+fn telling_lines<'a>(rel: &Path, text: &'a str) -> Vec<&'a str> {
+    if looks_secret(&shown(rel)) {
+        return Vec::new();
+    }
+    let mut lines = safe_lines(text);
+    lines.retain(|line| line.chars().filter(|c| c.is_alphabetic()).count() >= 3);
+    lines
+}
+
+/// Папка заметки — та, что просили: «Учёба», «Life/Здоровье» (подряд
+/// идущие папки пути, без учёта регистра).
+fn in_folder(rel: &Path, folder: &str) -> bool {
+    let lower = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let dirs = rel.parent().map(lower).unwrap_or_default();
+    let wanted = lower(Path::new(folder));
+    !wanted.is_empty() && dirs.windows(wanted.len()).any(|w| w == wanted)
+}
+
+/// Папка для счёта: в обзоре всего хранилища — верхняя, в обзоре папки —
+/// та, где лежит заметка.
+fn group_of(rel: &Path, whole: bool) -> String {
+    let dir = rel.parent().unwrap_or(Path::new(""));
+    let dir = if whole {
+        dir.components()
+            .next()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .unwrap_or_default()
+    } else {
+        dir.to_path_buf()
+    };
+    if dir.as_os_str().is_empty() {
+        "вне папок".into()
+    } else {
+        format!("«{}»", shown(&dir))
+    }
+}
+
+/// Папки: сколько заметок и когда последняя правка; большие — первыми.
+fn folder_lines(notes: &[(&PathBuf, &Note)], whole: bool) -> Vec<String> {
+    let mut groups: HashMap<String, (usize, Option<SystemTime>)> = HashMap::new();
+    for (rel, note) in notes {
+        let entry = groups.entry(group_of(rel, whole)).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.max(note.modified);
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    groups
+        .into_iter()
+        .map(|(name, (count, last))| {
+            format!("{name}: заметок {count}, последняя правка {}", day_of(last))
+        })
+        .collect()
+}
+
+/// Обзор прочитанного (чистая функция — для тестов).
+fn overview_text(index: &Index, folder: Option<&str>, now: SystemTime) -> Result<String, String> {
+    let mut notes: Vec<(&PathBuf, &Note)> = index
+        .notes
+        .iter()
+        .filter(|(rel, _)| folder.is_none_or(|f| in_folder(rel, f)))
+        .collect();
+    if notes.is_empty() {
+        let Some(f) = folder else {
+            return Err("в хранилище нет заметок".to_owned());
+        };
+        // Не ошибка: её текст пишется в журналы, а названия папок — личное.
+        let all: Vec<_> = index.notes.iter().collect();
+        let folders: Vec<String> = folder_lines(&all, true)
+            .into_iter()
+            .take(OVERVIEW_FOLDERS)
+            .collect();
+        return Ok(format!(
+            "Папки «{f}» в хранилище нет. Есть: {}.",
+            folders.join("; ")
+        ));
+    }
+    // Свежие — первыми.
+    notes.sort_by(|a, b| b.1.modified.cmp(&a.1.modified).then_with(|| a.0.cmp(b.0)));
+    let line = |rel: &Path, note: &Note, lines: Vec<&str>| {
+        let lines: Vec<String> = lines
+            .into_iter()
+            .map(|l| clip(l, OVERVIEW_LINE_CHARS))
+            .collect();
+        let mut item = format!("- «{}» ({})", shown(rel), day_of(note.modified));
+        if !lines.is_empty() {
+            item.push_str(": ");
+            item.push_str(&lines.join(" | "));
+        }
+        item
+    };
+    let mut text = match folder {
+        None => format!("Обзор хранилища. Заметок: {}.", notes.len()),
+        Some(f) => format!("Обзор папки «{f}». Заметок: {}.", notes.len()),
+    };
+    let mut section = |title: &str, items: Vec<String>, total: usize| {
+        if items.is_empty() {
+            return;
+        }
+        let left = total.saturating_sub(items.len());
+        text.push_str(&format!("\n\n{title}:\n{}", items.join("\n")));
+        if left > 0 {
+            text.push_str(&format!("\n(и ещё {left})"));
+        }
+    };
+
+    let folders = folder_lines(&notes, folder.is_none());
+    let total = folders.len();
+    let folders: Vec<String> = folders
+        .into_iter()
+        .take(OVERVIEW_FOLDERS)
+        .map(|f| format!("- {f}"))
+        .collect();
+    section("Папки", folders, total);
+
+    // Новое дописывается в конец («запиши идею») — показать последние строки.
+    let (ideas, other): (Vec<_>, Vec<_>) = notes
+        .iter()
+        .copied()
+        .partition(|(rel, _)| is_idea_note(rel));
+    let items = ideas
+        .iter()
+        .take(OVERVIEW_IDEAS)
+        .map(|(rel, note)| {
+            let lines = telling_lines(rel, &note.text);
+            let last = lines.len().saturating_sub(3);
+            line(rel, note, lines.into_iter().skip(last).collect())
+        })
+        .collect();
+    section(
+        "Заметки с идеями и планами (последние записи в каждой)",
+        items,
+        ideas.len(),
+    );
+
+    let old = |note: &Note| {
+        note.modified
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > OLD_AFTER)
+    };
+    let recent: Vec<_> = other.iter().filter(|(_, n)| !old(n)).collect();
+    let items = recent
+        .iter()
+        .take(OVERVIEW_RECENT)
+        .map(|(rel, note)| {
+            line(
+                rel,
+                note,
+                telling_lines(rel, &note.text).into_iter().take(2).collect(),
+            )
+        })
+        .collect();
+    section("Недавно менялись (начало заметки)", items, recent.len());
+
+    let mut tasks = Vec::new();
+    let mut total = 0;
+    for (rel, note) in &notes {
+        total += note.text.lines().filter_map(open_task).count();
+        for task in telling_lines(rel, &note.text)
+            .into_iter()
+            .filter_map(open_task)
+            .take(OVERVIEW_TASKS_PER_NOTE)
+        {
+            if tasks.len() < OVERVIEW_TASKS {
+                tasks.push(format!(
+                    "- {} («{}»)",
+                    clip(task, OVERVIEW_LINE_CHARS),
+                    shown(rel)
+                ));
+            }
+        }
+    }
+    section("Незавершённые дела", tasks, total);
+
+    // Самые давние — первыми, а среди них сначала идеи и планы, которых нет выше.
+    let shown_ideas: Vec<&PathBuf> = (ideas.iter().take(OVERVIEW_IDEAS))
+        .map(|(rel, _)| *rel)
+        .collect();
+    let mut forgotten: Vec<_> = notes
+        .iter()
+        .rev()
+        .filter(|(rel, n)| old(n) && !shown_ideas.contains(rel))
+        .collect();
+    forgotten.sort_by_key(|(rel, _)| !is_idea_note(rel));
+    let items = forgotten
+        .iter()
+        .take(OVERVIEW_OLD)
+        .map(|(rel, note)| line(rel, note, Vec::new()))
+        .collect();
+    section("Давно не трогали", items, forgotten.len());
+
+    text.push_str(
+        "\n\n(Это обрывки. Прежде чем делать выводы и предлагать идеи — прочитай notes_read \
+         одну-три подходящие заметки.)",
+    );
+    Ok(text)
+}
+
 impl Lookups for Notes {
     fn definitions(&self) -> Vec<Value> {
         definitions()
     }
 
     fn handles(&self, name: &str) -> bool {
-        name == SEARCH_TOOL || name == READ_TOOL
+        matches!(name, SEARCH_TOOL | READ_TOOL | OVERVIEW_TOOL)
     }
 
     fn describe(&self, call: &ToolCall) -> String {
         match parse(call) {
             Ok(Request::Search(q)) => format!("заметки: {}", clip(&q, 40)),
             Ok(Request::Read(p, _)) => format!("заметка: {}", clip(&shown(&p), 60)),
+            Ok(Request::Overview(None)) => "обзор заметок".into(),
+            Ok(Request::Overview(Some(f))) => format!("обзор заметок: {}", clip(&f, 40)),
             Err(_) => "заметки".into(),
         }
     }
@@ -565,6 +962,11 @@ impl Lookups for Notes {
                 out.insert("path".into(), shown(&p));
                 if part > 1 {
                     out.insert("part".into(), part.to_string());
+                }
+            }
+            Ok(Request::Overview(folder)) => {
+                if let Some(folder) = folder {
+                    out.insert("folder".into(), folder);
                 }
             }
             Err(_) => {}
@@ -596,6 +998,7 @@ impl Lookups for Notes {
         let result = parse(call).and_then(|request| match request {
             Request::Search(q) => self.search(&q),
             Request::Read(p, part) => self.read(&p, part),
+            Request::Overview(folder) => self.overview(folder.as_deref()),
         });
         let ms = started.elapsed().as_millis() as u64;
         match result {
@@ -818,6 +1221,144 @@ mod tests {
             "поиск: {found} строк ответа за {} мс",
             started.elapsed().as_millis()
         );
+        let started = Instant::now();
+        let chars = notes.overview(None).unwrap().chars().count();
+        println!(
+            "обзор: {chars} знаков за {} мс",
+            started.elapsed().as_millis()
+        );
+    }
+
+    #[test]
+    fn overview_shows_ideas_tasks_and_forgotten_notes() {
+        let (_dir, root) = vault();
+        let put = |rel: &str, text: &str, days_ago: u64| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(days_ago * 24 * 60 * 60);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        put(
+            "Идеи/Канал.md",
+            "---\ntags: видео\n---\nпервая идея\nвторая идея\nтретья идея\nчетвёртая идея\n\n---\n**Связи:** ↑ [[Главная]]\n",
+            2,
+        );
+        put(
+            "Дела.md",
+            "- [ ] купить лампу\n- [x] готово\n- [ ] пароль от почты qwerty\n",
+            1,
+        );
+        put("Архив/Гитара.md", "Аккорды на лето.", 200);
+        let notes = Notes::new(Vault::Fixed(root), &["life".into()], false);
+        let all = notes.run(&call(OVERVIEW_TOOL, json!({})));
+        assert!(!all.is_error, "{}", all.text);
+        let text = all.text;
+        let after = |title: &str| text.split(title).nth(1).unwrap_or("").to_owned();
+        assert!(text.contains("Заметок: 6."), "{text}");
+        assert!(text.contains("«Учёба»: заметок 2"), "{text}");
+        // Последние записи, без свойств и без первой строки.
+        let ideas = after("с идеями и планами");
+        assert!(
+            ideas.contains("вторая идея | третья идея | четвёртая идея"),
+            "{text}"
+        );
+        assert!(!text.contains("Связи"), "{text}");
+        assert!(!text.contains("tags") && !text.contains("первая идея"));
+        let tasks = after("Незавершённые дела");
+        assert!(tasks.contains("- купить лампу («Дела.md»)"), "{text}");
+        assert!(tasks.contains("(и ещё 1)") && !text.contains("готово | "));
+        assert!(!text.contains("qwerty"), "{text}");
+        assert!(after("Давно не трогали").contains("«Архив/Гитара.md»"));
+        // Исключённая папка и скрытые — не видны.
+        assert!(!text.contains("Анализы") && !text.contains("workspace"));
+
+        let part = notes.run(&call(OVERVIEW_TOOL, json!({"folder": "учёба"})));
+        assert!(part.text.contains("Сопромат.md") && !part.text.contains("Канал"));
+        let none = notes.run(&call(OVERVIEW_TOOL, json!({"folder": "Работа"})));
+        assert!(none.text.contains("Папки «Работа» в хранилище нет"));
+        assert!(none.text.contains("«Учёба»"), "{}", none.text);
+        assert!(none.record.error.is_none(), "папки — не в журнал");
+        assert!(!none.text.contains("Life"), "{}", none.text);
+    }
+
+    #[test]
+    fn old_ideas_beyond_the_list_are_among_forgotten() {
+        let (_dir, root) = vault();
+        std::fs::create_dir_all(root.join("Проекты")).unwrap();
+        for i in 0..OVERVIEW_IDEAS as u64 + 5 {
+            let path = root.join(format!("Проекты/Дело {i}.md"));
+            std::fs::write(&path, "Начал и бросил.").unwrap();
+            let when = SystemTime::now() - Duration::from_secs((100 + i) * 24 * 60 * 60);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(when).unwrap();
+        }
+        let notes = Notes::new(Vault::Fixed(root), &[], false);
+        let text = notes.overview(Some("Проекты")).unwrap();
+        let forgotten = text.split("Давно не трогали").nth(1).unwrap();
+        assert!(forgotten.contains("Дело 16.md"), "{text}");
+        assert!(!forgotten.contains("Дело 0.md"), "{text}");
+    }
+
+    #[test]
+    fn overview_stays_short_on_a_big_vault() {
+        let (_dir, root) = vault();
+        for i in 0..300 {
+            let line = format!("- [ ] дело {i} {}\n", "слово ".repeat(60));
+            let name = if i % 2 == 0 {
+                "Идеи"
+            } else {
+                "Записи"
+            };
+            let dir = root.join(format!("Папка {}", i % 40));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name} {i}.md")), line.repeat(5)).unwrap();
+        }
+        let notes = Notes::new(Vault::Fixed(root), &[], false);
+        let text = notes.overview(None).unwrap();
+        assert!(text.chars().count() < 14_000, "{}", text.chars().count());
+        assert!(text.contains("(и ещё "));
+    }
+
+    #[test]
+    fn idea_notes_and_secrets_are_recognised() {
+        for name in ["Идеи.md", "Планы/Лето.md", "Проект — сайт.md"] {
+            assert!(is_idea_note(Path::new(name)), "{name}");
+        }
+        for name in ["Идеал газ.md", "Планета.md", "Проектор.md"] {
+            assert!(!is_idea_note(Path::new(name)), "{name}");
+        }
+        for line in [
+            "Пароль: 1234",
+            "API key abc",
+            "sk0live1aaaabbbbccccdddd2222",
+            "карта 4276 1234 5678 9012",
+            "API-ключ: abc123",
+            "ПИН 4821",
+            "Ключ:sk-proj-AbC123dEf456GhI789jKl012",
+            "«tvly-dev-AbC123dEf456GhI789»",
+            "postgres://user:Pa55word@host/db",
+        ] {
+            assert!(looks_secret(line), "{line}");
+        }
+        for line in [
+            "Купить лампу",
+            "https://example.com/very/long/path/12345678",
+            "самоотверженность 2026",
+            "- 22.12.2026 15:30 — нарисовать длинную картину",
+        ] {
+            assert!(!looks_secret(line), "{line}");
+        }
+        assert_eq!(without_properties("---\nчерта"), "---\nчерта");
+        let lines = safe_lines("---\na: 1\n---\nтекст\n**Связи:** нет");
+        assert_eq!(lines, ["текст"]);
+        let lines = safe_lines(
+            "Пароль от почты:\nQwerty!23\n\nкупить лампу\n# Пароли\nроутер admin\n\nhunter22\n## Дела\nсдать отчёт",
+        );
+        assert_eq!(lines, ["купить лампу", "## Дела", "сдать отчёт"]);
+        let hidden = telling_lines(Path::new("Пароли.md"), "Почта: ivan / Qwerty!23");
+        assert!(hidden.is_empty());
     }
 
     #[test]

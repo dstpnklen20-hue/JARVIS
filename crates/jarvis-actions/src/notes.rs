@@ -61,7 +61,7 @@ fn paragraph_gap(text: &str) -> &'static str {
 /// Последние `count` записей (строки с `prefix`, без него), новые первыми.
 pub fn last_entries(file: &Path, prefix: &str, count: usize) -> io::Result<Vec<String>> {
     let text = std::fs::read_to_string(file)?;
-    let body = &text[..footer_start(&text).unwrap_or(text.len())];
+    let body = without_footer(&text);
     let entries: Vec<String> = body
         .lines()
         .filter_map(|l| l.strip_prefix(prefix))
@@ -85,6 +85,11 @@ fn looks_like_stamp(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_digit())
         && s.chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '.' | ':' | ' ' | '-'))
+}
+
+/// Текст заметки без подвала «---», «**Связи:** …».
+pub fn without_footer(text: &str) -> &str {
+    &text[..footer_start(text).unwrap_or(text.len())]
 }
 
 /// Начало подвала: последняя строка «---», после которой есть «**Связи:**».
